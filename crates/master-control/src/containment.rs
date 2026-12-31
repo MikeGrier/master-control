@@ -200,6 +200,45 @@ impl Containment {
         }
     }
 
+    /// Arm the process-wide stop handler for this tree.
+    ///
+    /// One run can be armed. A second call while another run is armed does
+    /// not replace it and returns [`None`]. Drop of the returned guard clears
+    /// only this run's record. Drop of the containment still kills this tree.
+    pub fn arm_foreground_stop(&self) -> Option<ForegroundStop> {
+        match &self.inner {
+            #[cfg(windows)]
+            Inner::Job(job) => job::arm_stop(job.raw_handle()).map(|handle| ForegroundStop {
+                #[cfg(windows)]
+                handle,
+            }),
+            #[cfg(unix)]
+            Inner::Group(group) => {
+                group
+                    .pgid()
+                    .and_then(process_group::arm_stop)
+                    .map(|pgid| ForegroundStop {
+                        #[cfg(unix)]
+                        pgid,
+                    })
+            }
+        }
+    }
+
+    /// Reap direct children of this tree that the waited process did not.
+    pub fn reap_tree(&self) {
+        #[cfg(unix)]
+        if let Inner::Group(group) = &self.inner
+            && let Some(pgid) = group.pgid()
+        {
+            process_group::reap(pgid);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+        }
+    }
+
     #[cfg(all(test, windows))]
     fn job_limit_flags(&self) -> Result<u32, ContainmentError> {
         match &self.inner {
@@ -212,6 +251,25 @@ impl Containment {
         match &self.inner {
             Inner::Job(job) => job.memory_limit(),
         }
+    }
+}
+
+/// The process-wide stop record for one armed run.
+///
+/// Drop clears that record only. It does not kill the tree.
+pub struct ForegroundStop {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    pgid: i32,
+}
+
+impl Drop for ForegroundStop {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        job::disarm_stop(self.handle);
+        #[cfg(unix)]
+        process_group::disarm_stop(self.pgid);
     }
 }
 

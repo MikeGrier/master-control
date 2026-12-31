@@ -25,6 +25,18 @@ fn expect(width: u32, heap: u32, metadir: &str) -> Vec<String> {
     ]
 }
 
+#[cfg(unix)]
+#[test]
+fn a_non_unicode_metadir_is_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let slot = Slot::new(1, HeapGib::new(1).unwrap()).unwrap();
+    let path = Path::new(OsStr::from_bytes(b"/tmp/mc-\xff-meta"));
+    let err = ForegroundRun::new(slot, path).expect_err("non-unicode");
+    assert_eq!(err, LaunchError::PathNotUnicode);
+}
+
 #[test]
 fn flag_spellings_are_the_command_the_inventory_uses() {
     assert_eq!(flags::ACTIVE_PROCESSOR_COUNT, "-XX:ActiveProcessorCount=");

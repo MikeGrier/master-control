@@ -550,3 +550,11 @@ A rejected push discards the commit and does not change belief.
 
 A host owns an item only when the remote claim names it. That is `Ownership`.
 This step has no lease, no grace, no slot, and no merge.
+
+## Cache root
+
+The cache root passed to `toolchain` is an absolute path. A relative root,
+including an empty one, is refused. The resolver does not call
+`std::path::absolute` and does not join it onto the current directory. The
+caller supplies the root. A launch that receives a relative jar path is a
+resolver defect, not a later check.

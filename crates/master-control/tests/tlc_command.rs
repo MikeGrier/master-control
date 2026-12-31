@@ -126,6 +126,20 @@ fn log_text(outcome: &tlc::CommandOutcome) -> String {
     std::fs::read_to_string(log).expect("log text")
 }
 
+fn log_name(path: &Path) -> String {
+    path.file_name()
+        .expect("log name")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn state_name(path: &Path) -> String {
+    path.file_name()
+        .expect("state name")
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[test]
 fn ten_tlc_exits_come_back_unchanged() {
     let codes = [0, 1, 2, 3, 4, 5, 12, 13, 14, 255];
@@ -149,10 +163,23 @@ fn ten_tlc_exits_come_back_unchanged() {
             "{text}"
         );
         let metadir = outcome.metadir.as_ref().expect("metadir");
-        assert!(metadir.ends_with(Path::new("states").join("Witness")));
         assert!(metadir.is_dir());
+        assert!(state_name(metadir).starts_with("Witness.cfg."));
+        assert!(
+            metadir
+                .parent()
+                .expect("state parent")
+                .ends_with(Path::new("states").join("spec"))
+        );
         let log = outcome.log.as_ref().expect("log");
-        assert!(log.ends_with(Path::new("tlc").join("Witness.out")));
+        let log_name = log_name(log);
+        assert!(log_name.starts_with("Witness.cfg."));
+        assert!(log_name.ends_with(".out"));
+        assert!(
+            log.parent()
+                .expect("log parent")
+                .ends_with(Path::new("tlc").join("spec"))
+        );
     }
 }
 
@@ -184,9 +211,10 @@ fn a_named_config_keeps_its_own_log_and_state() {
         .join("Witness-violate.cfg");
     let outcome = run(&fixture, &["--config", &config.to_string_lossy()], 0);
     let log = outcome.log.as_ref().expect("log");
-    assert!(log.ends_with("Witness-violate.out"));
+    assert!(log_name(log).starts_with("Witness-violate.cfg."));
+    assert!(log_name(log).ends_with(".out"));
     let metadir = outcome.metadir.as_ref().expect("metadir");
-    assert!(metadir.ends_with("Witness-violate"));
+    assert!(state_name(metadir).starts_with("Witness-violate.cfg."));
     let text = log_text(&outcome);
     assert!(text.contains("arg:Witness.tla"), "{text}");
     assert!(text.contains("arg:Witness-violate.cfg"), "{text}");
@@ -296,14 +324,49 @@ fn a_missing_jar_is_a_toolchain_refusal() {
 }
 
 #[test]
+fn same_stem_configs_in_different_directories_do_not_share_a_log() {
+    let fixture = Fixture::new("check.cfg");
+    let other_dir = fixture.root.join("alternate");
+    std::fs::create_dir_all(&other_dir).expect("alternate");
+    let other = other_dir.join("check.cfg");
+    std::fs::write(&other, "SPECIFICATION Spec\n").expect("cfg");
+    let first_cfg = fixture.spec.parent().expect("spec dir").join("check.cfg");
+    let first = run(&fixture, &["--config", &first_cfg.to_string_lossy()], 0);
+    let second = run(&fixture, &["--config", &other.to_string_lossy()], 0);
+    assert_eq!(first.exit_code, 0, "{}", first.message);
+    assert_eq!(second.exit_code, 0, "{}", second.message);
+    let first_log = first.log.as_ref().expect("first log");
+    let second_log = second.log.as_ref().expect("second log");
+    assert_ne!(first_log, second_log);
+    assert!(log_name(first_log).starts_with("check.cfg."));
+    assert!(log_name(second_log).starts_with("check.cfg."));
+    assert!(
+        first_log
+            .parent()
+            .expect("first parent")
+            .ends_with(Path::new("tlc").join("spec"))
+    );
+    assert!(
+        second_log
+            .parent()
+            .expect("second parent")
+            .ends_with(Path::new("tlc").join("alternate"))
+    );
+}
+
+#[test]
+fn two_runs_of_the_same_config_do_not_share_a_log() {
+    let fixture = Fixture::new("Witness.cfg");
+    let first = run(&fixture, &[], 0);
+    let second = run(&fixture, &[], 0);
+    assert_ne!(first.log, second.log);
+    assert_ne!(first.metadir, second.metadir);
+}
+
+#[test]
 fn a_log_that_cannot_be_opened_is_not_exit_zero() {
     let fixture = Fixture::new("Witness.cfg");
-    let blocked = fixture
-        .root
-        .join(".scratch")
-        .join("tlc")
-        .join("Witness.out");
-    std::fs::create_dir_all(&blocked).expect("block log");
+    std::fs::write(fixture.root.join(".scratch"), b"not a directory").expect("block scratch");
     let outcome = run(&fixture, &[], 0);
     assert_eq!(outcome.end, Some(RunEnd::CouldNotRun));
     assert_eq!(outcome.outcome, Outcome::CouldNotRun);

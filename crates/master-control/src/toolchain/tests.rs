@@ -165,6 +165,20 @@ fn linux_cache_prefers_xdg_cache_home() {
 }
 
 #[test]
+fn linux_cache_ignores_a_relative_xdg_cache_home() {
+    let home = Path::new("/home/user");
+    let relative = Path::new("relative-cache");
+    let empty = Path::new("");
+    for xdg in [relative, empty] {
+        let dir = toolchain_cache_dir(CacheOs::Linux, None, Some(xdg), Some(home)).expect("dir");
+        assert_eq!(
+            dir,
+            home.join(".cache").join("master-control").join("toolchain")
+        );
+    }
+}
+
+#[test]
 fn linux_cache_falls_back_to_home_cache() {
     let home = Path::new("/home/user");
     let dir = toolchain_cache_dir(CacheOs::Linux, None, None, Some(home)).expect("dir");
@@ -242,6 +256,25 @@ fn empty_build_is_a_missing_pin() {
     })
     .expect_err("empty build");
     assert_eq!(err, ResolveError::MissingPin);
+}
+
+#[test]
+fn a_relative_cache_root_is_refused() {
+    let pin = pin_for(&sha256_hex(b"jar"));
+    let java = std::env::temp_dir().join("java.exe");
+    let cases = [Path::new("cache"), Path::new(""), Path::new(".")];
+    for root in cases {
+        let err = resolve_reported(&pin, &java, root, |_| {
+            panic!("a relative cache root was probed")
+        })
+        .expect_err("relative root");
+        assert_eq!(err, ResolveError::CacheRootNotAbsolute);
+        let err = cache_jar(root, &pin.tlc_sha256, b"jar").expect_err("store");
+        assert_eq!(err, JarPinError::CacheRootNotAbsolute);
+        let err = open_cached_jar(root, &pin.tlc_sha256).expect_err("open");
+        assert_eq!(err, JarPinError::CacheRootNotAbsolute);
+        assert!(!root.join(&pin.tlc_sha256).exists());
+    }
 }
 
 #[test]

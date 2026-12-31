@@ -1,5 +1,7 @@
 // Copyright (c) Michael Grier.
 
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
 use super::{ContainmentError, Enforcement, Policy, process_group_enforcement};
 
 /// A process group. The group id is the first added process. There is no
@@ -29,6 +31,10 @@ impl ProcessGroup {
 
     pub fn enforcement(&self) -> Enforcement {
         self.enforcement
+    }
+
+    pub fn pgid(&self) -> Option<i32> {
+        self.pgid
     }
 
     pub fn add(&mut self, pid: u32) -> Result<(), ContainmentError> {
@@ -84,5 +90,73 @@ pub unsafe fn enter_own_process_group() -> std::io::Result<()> {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+
+/// One armed foreground run per process. A second run does not replace the
+/// recorded group: the handler would otherwise kill the wrong tree.
+static ARMED_PGID: AtomicI32 = AtomicI32::new(0);
+static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Record `pgid` and install the stop handler if this process has not already
+/// armed a run.
+///
+/// The child is in its own group, so the terminal's SIGINT does not reach it.
+/// The handler SIGKILLs the recorded group. It does not exit this process:
+/// the thread that waited reaps the child and joins the stream copiers.
+pub fn arm_stop(pgid: i32) -> Option<i32> {
+    if pgid <= 0 {
+        return None;
+    }
+    if ARMED_PGID
+        .compare_exchange(0, pgid, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    if HANDLER_INSTALLED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        install_stop_handler();
+    }
+    Some(pgid)
+}
+
+/// Clear `pgid` only when it is still the recorded group. Another run's
+/// record is left in place.
+pub fn disarm_stop(pgid: i32) {
+    let _ = ARMED_PGID.compare_exchange(pgid, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Reap direct children in `pgid` that the waited child did not reap.
+pub fn reap(pgid: i32) {
+    if pgid <= 0 {
+        return;
+    }
+    loop {
+        let rc = unsafe { libc::waitpid(-pgid, std::ptr::null_mut(), libc::WNOHANG) };
+        if rc <= 0 {
+            break;
+        }
+    }
+}
+
+fn install_stop_handler() {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = stop_handler as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+    }
+}
+
+extern "C" fn stop_handler(_signal: i32) {
+    let pgid = ARMED_PGID.load(Ordering::Acquire);
+    if pgid > 0 {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
     }
 }

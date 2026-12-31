@@ -30,6 +30,9 @@ pub enum LaunchError {
     NoHeap,
     /// TLC state has nowhere to go.
     NoMetadir,
+    /// Java receives the path as a Unicode argument. A path that is not
+    /// Unicode would be a different directory from the one created.
+    PathNotUnicode,
 }
 
 impl std::fmt::Display for LaunchError {
@@ -38,6 +41,7 @@ impl std::fmt::Display for LaunchError {
             Self::NoWorkers => write!(f, "slot width is zero"),
             Self::NoHeap => write!(f, "requested heap is zero"),
             Self::NoMetadir => write!(f, "metadir is empty"),
+            Self::PathNotUnicode => write!(f, "path is not Unicode"),
         }
     }
 }
@@ -100,6 +104,9 @@ impl ForegroundRun {
         if metadir.as_os_str().is_empty() {
             return Err(LaunchError::NoMetadir);
         }
+        if metadir.to_str().is_none() {
+            return Err(LaunchError::PathNotUnicode);
+        }
         Ok(Self { slot, metadir })
     }
 
@@ -148,7 +155,10 @@ impl ArgumentList {
             width,
             flags::NO_GENERATE_SPEC_TE.to_string(),
             flags::METADIR.to_string(),
-            metadir.to_string_lossy().into_owned(),
+            // `ForegroundRun::new` refuses a metadir that is not Unicode, and
+            // this list is built from that run. The argument is the path that
+            // was created, not a replacement of its non-Unicode bytes.
+            metadir.to_str().expect("metadir is Unicode").to_string(),
         ];
         Self { jvm, tlc }
     }

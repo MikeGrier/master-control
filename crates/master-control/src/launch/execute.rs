@@ -93,11 +93,19 @@ where
     let status = thread::scope(|scope| {
         scope.spawn(|| copy_stream(child_out, &log, &stdout));
         scope.spawn(|| copy_stream(child_err, &log, &stderr));
-        child.wait()
+        // Armed before wait. The child is not in this process's foreground
+        // group, so a console stop does not reach it unless this handler
+        // kills the recorded tree. The handler does not exit this process.
+        let stop = containment.arm_foreground_stop();
+        let waited = child.wait();
+        containment.reap_tree();
+        drop(stop);
+        // Kill any descendant that still holds a pipe, then let the scope
+        // join the copiers. The kill is not TLC's exit: `java` has already
+        // been waited.
+        drop(containment);
+        waited
     });
-    // The containment object stays alive until wait returns. Closing it kills
-    // the tree, and that kill is not TLC's exit.
-    drop(containment);
     match status {
         Ok(status) => status.code().ok_or(StartError::NoExit),
         Err(_) => Err(StartError::Spawn),

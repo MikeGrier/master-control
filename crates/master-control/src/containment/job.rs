@@ -1,10 +1,13 @@
 // Copyright (c) Michael Grier.
 
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    GetLastError, HANDLE, SetLastError,
 };
+use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_AFFINITY,
     JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -12,6 +15,7 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
@@ -69,7 +73,13 @@ impl Job {
         }
         let memory = match policy.memory_cap_bytes {
             Some(bytes) => {
-                let cap = usize::try_from(bytes).map_err(|_| ContainmentError::CapTooLarge)?;
+                let cap = match usize::try_from(bytes) {
+                    Ok(cap) => cap,
+                    Err(_) => {
+                        unsafe { CloseHandle(handle) };
+                        return Err(ContainmentError::CapTooLarge);
+                    }
+                };
                 flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
                 Some(cap)
             }
@@ -129,6 +139,10 @@ impl Job {
 
     pub fn enforcement(&self) -> Enforcement {
         self.enforcement
+    }
+
+    pub fn raw_handle(&self) -> HANDLE {
+        self.handle
     }
 
     pub fn add(&mut self, pid: u32) -> Result<(), ContainmentError> {
@@ -223,4 +237,85 @@ fn query_limits(handle: HANDLE) -> Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 
     } else {
         Ok(info)
     }
+}
+
+/// Duplicate of the armed job. Drop of the job closes its own handle and
+/// must not close this one while the handler can still call
+/// `TerminateJobObject`.
+static ARMED_JOB: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Record a duplicate of `handle` and install the console handler if this
+/// process has not already armed a run.
+///
+/// A second run does not replace the recorded handle. The handler terminates
+/// the recorded job and returns without ending this process, so the thread
+/// that waited can still reap and join.
+pub fn arm_stop(handle: HANDLE) -> Option<HANDLE> {
+    if handle.is_null() {
+        return None;
+    }
+    let mut duplicate = std::ptr::null_mut();
+    let copied = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            handle,
+            GetCurrentProcess(),
+            &mut duplicate,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if copied == 0 || duplicate.is_null() {
+        return None;
+    }
+    if ARMED_JOB
+        .compare_exchange(
+            std::ptr::null_mut(),
+            duplicate,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        unsafe { CloseHandle(duplicate) };
+        return None;
+    }
+    if HANDLER_INSTALLED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        unsafe { SetConsoleCtrlHandler(Some(console_stop), 1) };
+    }
+    Some(duplicate)
+}
+
+/// Close `handle` only when it is still the recorded duplicate. Another
+/// run's duplicate is left in place.
+pub fn disarm_stop(handle: HANDLE) {
+    if ARMED_JOB
+        .compare_exchange(
+            handle,
+            std::ptr::null_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+        && !handle.is_null()
+    {
+        unsafe { CloseHandle(handle) };
+    }
+}
+
+unsafe extern "system" fn console_stop(ctrl: u32) -> i32 {
+    if ctrl == CTRL_C_EVENT || ctrl == CTRL_BREAK_EVENT {
+        let handle = ARMED_JOB.load(Ordering::Acquire);
+        if !handle.is_null() {
+            // The recorded value is a live duplicate of the armed job.
+            unsafe { TerminateJobObject(handle, TREE_KILLED) };
+        }
+        return 1;
+    }
+    0
 }

@@ -4,6 +4,8 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -30,6 +32,7 @@ pub enum JarPinError {
     DigestMismatch,
     Missing,
     Store,
+    CacheRootNotAbsolute,
 }
 
 impl std::fmt::Display for JarPinError {
@@ -39,6 +42,7 @@ impl std::fmt::Display for JarPinError {
             Self::DigestMismatch => write!(f, "tla2tools.jar digest does not match the pin"),
             Self::Missing => write!(f, "pinned tla2tools.jar is not in the cache"),
             Self::Store => write!(f, "pinned tla2tools.jar could not be stored"),
+            Self::CacheRootNotAbsolute => write!(f, "cache root is not absolute"),
         }
     }
 }
@@ -63,11 +67,17 @@ pub fn toolchain_cache_dir(
         CacheOs::Windows => local_app_data?.to_path_buf(),
         CacheOs::Macos => home?.join("Library").join("Caches"),
         CacheOs::Linux => match xdg_cache {
-            Some(dir) => dir.to_path_buf(),
-            None => home?.join(".cache"),
+            Some(dir) if linux_absolute(dir) => dir.to_path_buf(),
+            _ => home?.join(".cache"),
         },
     };
     Some(base.join("master-control").join("toolchain"))
+}
+
+/// A Linux cache root is absolute when its first component is the root
+/// directory. An empty or relative value is not a cache root.
+fn linux_absolute(path: &Path) -> bool {
+    path.components().next() == Some(std::path::Component::RootDir)
 }
 
 /// A pin the resolver can enforce. The JDK digest identifies the archive.
@@ -92,6 +102,7 @@ pub enum ResolveError {
     BuildMismatch,
     DigestMismatch,
     MissingJar,
+    CacheRootNotAbsolute,
     Probe,
 }
 
@@ -103,6 +114,7 @@ impl std::fmt::Display for ResolveError {
             Self::BuildMismatch => write!(f, "java build is not the pin"),
             Self::DigestMismatch => write!(f, "tla2tools.jar digest does not match the pin"),
             Self::MissingJar => write!(f, "pinned tla2tools.jar is not in the cache"),
+            Self::CacheRootNotAbsolute => write!(f, "cache root is not absolute"),
             Self::Probe => write!(f, "java build could not be read"),
         }
     }
@@ -142,7 +154,8 @@ pub fn parse_pin(text: &str) -> Result<ToolchainPin, ResolveError> {
     })
 }
 
-/// Resolve `java` and the cached jar. `java` must already be an absolute path.
+/// Resolve `java` and the cached jar. `java` and `cache_root` must already be
+/// absolute paths. A relative cache root is refused; it is not rewritten.
 /// `PATH` is not consulted. The archive digest is required to be pinned and is
 /// not compared to the executable: that digest identifies the zip.
 pub fn resolve(
@@ -181,6 +194,9 @@ fn resolve_reported(
     if !java.is_absolute() {
         return Err(ResolveError::JavaNotAbsolute);
     }
+    if !cache_root.is_absolute() {
+        return Err(ResolveError::CacheRootNotAbsolute);
+    }
     let reported = probe(java)?;
     if reported != pin.jdk_build {
         return Err(ResolveError::BuildMismatch);
@@ -197,42 +213,101 @@ fn map_jar_error(err: JarPinError) -> ResolveError {
         JarPinError::Unpinned => ResolveError::MissingPin,
         JarPinError::DigestMismatch => ResolveError::DigestMismatch,
         JarPinError::Missing | JarPinError::Store => ResolveError::MissingJar,
+        JarPinError::CacheRootNotAbsolute => ResolveError::CacheRootNotAbsolute,
     }
 }
 
 fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, ResolveError> {
-    let mut child = Command::new(java)
+    let mut containment =
+        crate::containment::Containment::create(crate::containment::Policy::foreground())
+            .map_err(|_| ResolveError::Probe)?;
+    let mut command = Command::new(java);
+    command
         .arg(JAVA_VERSION_ARG)
         .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| ResolveError::Probe)?;
+        .stderr(Stdio::piped());
+    // The probe child is in its own group before exec, so a timeout can kill
+    // a descendant that inherited a pipe and not this process's group.
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| crate::containment::enter_own_process_group());
+    }
+    let mut child = command.spawn().map_err(|_| ResolveError::Probe)?;
+    let _ = containment.add(child.id());
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
     let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < JAVA_PROBE_WAIT => {
-                std::thread::sleep(JAVA_PROBE_POLL);
-            }
-            Ok(None) => {
+    let out_buf = Mutex::new(Vec::new());
+    let err_buf = Mutex::new(Vec::new());
+    let out_done = AtomicBool::new(stdout.is_none());
+    let err_done = AtomicBool::new(stderr.is_none());
+    let status = std::thread::scope(|scope| {
+        if let Some(mut pipe) = stdout {
+            let buf = &out_buf;
+            let done = &out_done;
+            scope.spawn(move || {
+                let mut local = Vec::new();
+                let _ = pipe.read_to_end(&mut local);
+                *buf.lock().unwrap_or_else(|err| err.into_inner()) = local;
+                done.store(true, Ordering::Release);
+            });
+        }
+        if let Some(mut pipe) = stderr {
+            let buf = &err_buf;
+            let done = &err_done;
+            scope.spawn(move || {
+                let mut local = Vec::new();
+                let _ = pipe.read_to_end(&mut local);
+                *buf.lock().unwrap_or_else(|err| err.into_inner()) = local;
+                done.store(true, Ordering::Release);
+            });
+        }
+        loop {
+            if started.elapsed() >= JAVA_PROBE_WAIT {
+                let _ = containment.kill_tree();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(ResolveError::Probe);
             }
-            Err(_) => return Err(ResolveError::Probe),
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // The deadline still covers collection. A descendant that
+                    // kept a write end open is killed rather than waited on
+                    // past the deadline; the readers then see EOF.
+                    while started.elapsed() < JAVA_PROBE_WAIT
+                        && (!out_done.load(Ordering::Acquire) || !err_done.load(Ordering::Acquire))
+                    {
+                        std::thread::sleep(JAVA_PROBE_POLL);
+                    }
+                    if !out_done.load(Ordering::Acquire) || !err_done.load(Ordering::Acquire) {
+                        let _ = containment.kill_tree();
+                    }
+                    return Ok(status);
+                }
+                Ok(None) => std::thread::sleep(JAVA_PROBE_POLL),
+                Err(_) => {
+                    let _ = containment.kill_tree();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ResolveError::Probe);
+                }
+            }
         }
-    };
+    })?;
     if !status.success() {
         return Err(ResolveError::Probe);
     }
     let mut text = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut text);
+    if let Ok(out) = String::from_utf8(out_buf.into_inner().unwrap_or_else(|err| err.into_inner()))
+    {
+        text.push_str(&out);
     }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut text);
+    if let Ok(err) = String::from_utf8(err_buf.into_inner().unwrap_or_else(|err| err.into_inner()))
+    {
+        text.push_str(&err);
     }
     reported_build(&text).ok_or(ResolveError::BuildMismatch)
 }
@@ -292,6 +367,7 @@ pub fn cache_jar(
     expected_sha256: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, JarPinError> {
+    require_absolute_cache_root(cache_root)?;
     let expected = require_digest(expected_sha256)?;
     if sha256_hex(bytes) != expected {
         return Err(JarPinError::DigestMismatch);
@@ -299,18 +375,50 @@ pub fn cache_jar(
     let dir = cache_root.join(&expected);
     std::fs::create_dir_all(&dir).map_err(|_| JarPinError::Store)?;
     let dest = dir.join(JAR_FILE_NAME);
-    let partial = dir.join("tla2tools.jar.partial");
-    std::fs::write(&partial, bytes).map_err(|_| JarPinError::Store)?;
-    if dest.exists() {
-        std::fs::remove_file(&dest).map_err(|_| JarPinError::Store)?;
+    if cached_matches(&dest, &expected) {
+        return Ok(dest);
     }
-    std::fs::rename(&partial, &dest).map_err(|_| JarPinError::Store)?;
-    open_cached_jar(cache_root, &expected)
+    let partial = dir.join(staging_name());
+    if std::fs::write(&partial, bytes).is_err() {
+        return Err(JarPinError::Store);
+    }
+    if cached_matches(&dest, &expected) {
+        let _ = std::fs::remove_file(&partial);
+        return Ok(dest);
+    }
+    // A private staging file, never a shared `.partial`. An already-valid
+    // destination is left in place: unlinking it opens a window where a
+    // reader sees the pin missing. A destination that is absent is published
+    // by rename. A rename that loses to another publisher rechecks the
+    // destination rather than deleting it.
+    if !dest.exists() && std::fs::rename(&partial, &dest).is_ok() {
+        return open_cached_jar(cache_root, &expected);
+    }
+    let _ = std::fs::remove_file(&partial);
+    if cached_matches(&dest, &expected) {
+        return Ok(dest);
+    }
+    Err(JarPinError::Store)
 }
 
-/// Return the cached jar only when its bytes hash to the pin. A missing pin,
-/// a missing file, or a digest mismatch is not a path a launch may use.
+fn staging_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("tla2tools.jar.{}.{n}.partial", std::process::id())
+}
+
+fn cached_matches(dest: &Path, expected: &str) -> bool {
+    std::fs::read(dest)
+        .ok()
+        .is_some_and(|bytes| sha256_hex(&bytes) == expected)
+}
+
+/// Return the cached jar only when the cache root is absolute and the jar
+/// bytes hash to the pin. A relative root is refused. It is not rewritten
+/// into an absolute path. A missing pin, a missing file, or a digest mismatch
+/// is not a path a launch may use.
 pub fn open_cached_jar(cache_root: &Path, expected_sha256: &str) -> Result<PathBuf, JarPinError> {
+    require_absolute_cache_root(cache_root)?;
     let expected = require_digest(expected_sha256)?;
     let dest = cache_root.join(&expected).join(JAR_FILE_NAME);
     let bytes = std::fs::read(&dest).map_err(|_| JarPinError::Missing)?;
@@ -318,6 +426,14 @@ pub fn open_cached_jar(cache_root: &Path, expected_sha256: &str) -> Result<PathB
         return Err(JarPinError::DigestMismatch);
     }
     Ok(dest)
+}
+
+fn require_absolute_cache_root(cache_root: &Path) -> Result<(), JarPinError> {
+    if cache_root.is_absolute() {
+        Ok(())
+    } else {
+        Err(JarPinError::CacheRootNotAbsolute)
+    }
 }
 
 fn require_digest(expected_sha256: &str) -> Result<String, JarPinError> {

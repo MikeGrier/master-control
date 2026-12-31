@@ -41,7 +41,7 @@ $Patterns = @(
 # Binary files (images, archives, .binlog fixtures, etc.) are skipped.
 $TextExtensions = @(
     '.rs', '.toml', '.md', '.txt', '.json', '.yaml', '.yml',
-    '.ps1', '.psm1', '.psd1', '.sh', '.cfg', '.ini', '.ts',
+    '.ps1', '.psm1', '.psd1', '.sh', '.cfg', '.ini', '.tla', '.ts',
     '.lock', '.gitignore', '.gitattributes', '.vscodeignore'
 )
 
@@ -66,13 +66,13 @@ function Get-TargetFiles {
                 Where-Object { Test-IsTextFile $_.FullName } |
                 ForEach-Object { $_.FullName }
         }
-        Write-Error "Path not found: $Path"
+        Write-Error "Path not found: $Path" -ErrorAction Continue
         exit 2
     }
     # Default: all files tracked by git.
     $repoRoot = (& git rev-parse --show-toplevel 2>$null)
     if (-not $repoRoot) {
-        Write-Error 'Not inside a git repository; pass -Path explicitly.'
+        Write-Error 'Not inside a git repository; pass -Path explicitly.' -ErrorAction Continue
         exit 2
     }
     Push-Location $repoRoot

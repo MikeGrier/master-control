@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::launch::{ForegroundRun, HeapGib, LaunchError, Request, Slot, execute};
 use crate::outcome::{self, Outcome, RunEnd};
@@ -110,20 +111,16 @@ fn prepare(request: &CommandRequest<'_>, parsed: &Parsed) -> Result<Prepared, Co
             absolute_file(&sibling)?
         }
     };
+    if spec.to_str().is_none() || config.to_str().is_none() {
+        return Err(launch_usage(LaunchError::PathNotUnicode));
+    }
     let working_dir = spec
         .parent()
         .ok_or_else(|| CommandOutcome::usage("spec has no directory"))?
         .to_path_buf();
-    let name = config
-        .file_stem()
-        .ok_or_else(|| CommandOutcome::usage("config has no name"))?;
     let root = repository_root(&spec)
         .ok_or_else(|| could_not_run("spec is not in a repository", None, None))?;
-    let log = root
-        .join(".scratch")
-        .join("tlc")
-        .join(Path::new(name).with_extension("out"));
-    let metadir = root.join(".scratch").join("tlc").join("states").join(name);
+    let (log, metadir) = scratch_paths(&root, &config)?;
     let width = parsed.workers.unwrap_or_else(default_workers);
     let heap = parsed.heap_gib.unwrap_or(DEFAULT_HEAP_GIB);
     let slot = Slot::new(width, HeapGib::new(heap).map_err(launch_usage)?).map_err(launch_usage)?;
@@ -229,6 +226,43 @@ fn default_workers() -> u32 {
         .map(|count| u32::try_from(count.get()).unwrap_or(1))
         .unwrap_or(1)
         .max(1)
+}
+
+/// Log and state paths for one run.
+///
+/// The identity is the config path relative to the repository, not the
+/// config's file stem. `spec/check.cfg` and `alternate/check.cfg` do not
+/// share a log. The run token is unique in this process, so two runs of the
+/// same config do not share a file either. The log name keeps the config's
+/// full file name and appends `.out`.
+fn scratch_paths(root: &Path, config: &Path) -> Result<(PathBuf, PathBuf), CommandOutcome> {
+    let relative = config.strip_prefix(root).map_err(|_| {
+        CommandOutcome::usage("config is not in the repository that holds the spec")
+    })?;
+    let file_name = relative
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| CommandOutcome::usage("config has no name"))?;
+    let parent = relative.parent().unwrap_or(Path::new(""));
+    let token = run_token();
+    let mut log_name = OsString::from(file_name);
+    log_name.push(".");
+    log_name.push(&token);
+    log_name.push(".out");
+    let mut state_name = OsString::from(file_name);
+    state_name.push(".");
+    state_name.push(&token);
+    let base = root.join(".scratch").join("tlc");
+    Ok((
+        base.join(parent).join(log_name),
+        base.join("states").join(parent).join(state_name),
+    ))
+}
+
+fn run_token() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{n}", std::process::id())
 }
 
 fn repository_root(spec: &Path) -> Option<PathBuf> {
