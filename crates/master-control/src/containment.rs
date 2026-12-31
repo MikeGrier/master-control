@@ -208,9 +208,9 @@ impl Containment {
     pub fn arm_foreground_stop(&self) -> Option<ForegroundStop> {
         match &self.inner {
             #[cfg(windows)]
-            Inner::Job(job) => job::arm_stop(job.raw_handle()).map(|handle| ForegroundStop {
+            Inner::Job(job) => job::arm_stop(job).map(|token| ForegroundStop {
                 #[cfg(windows)]
-                handle,
+                token,
             }),
             #[cfg(unix)]
             Inner::Group(group) => {
@@ -259,7 +259,7 @@ impl Containment {
 /// Drop clears that record only. It does not kill the tree.
 pub struct ForegroundStop {
     #[cfg(windows)]
-    handle: windows_sys::Win32::Foundation::HANDLE,
+    token: job::StopToken,
     #[cfg(unix)]
     pgid: i32,
 }
@@ -267,7 +267,7 @@ pub struct ForegroundStop {
 impl Drop for ForegroundStop {
     fn drop(&mut self) {
         #[cfg(windows)]
-        job::disarm_stop(self.handle);
+        job::disarm_stop(&self.token);
         #[cfg(unix)]
         process_group::disarm_stop(self.pgid);
     }

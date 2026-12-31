@@ -558,3 +558,15 @@ including an empty one, is refused. The resolver does not call
 `std::path::absolute` and does not join it onto the current directory. The
 caller supplies the root. A launch that receives a relative jar path is a
 resolver defect, not a later check.
+
+## Armed job handle
+
+The console handler and the armed run share one job handle. That handle is a
+`SharedHandle`: one `OwnedHandle` behind an `Arc`. The slot lock is held only
+while that `Arc` is cloned or taken. `TerminateJobObject` runs after the lock
+is released, on the clone. The `Arc` count is not a kernel handle count. The
+kernel object stays open until the last clone drops, so clearing the slot
+does not close a reference the handler already holds. The handler does not
+call `DuplicateHandle`.
+
+A handler with no armed job returns not-handled.

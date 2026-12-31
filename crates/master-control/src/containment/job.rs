@@ -1,11 +1,12 @@
 // Copyright (c) Michael Grier.
 
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Mutex, MutexGuard};
 
+use win_shared_os_owned_handle::SharedHandle;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    GetLastError, HANDLE, SetLastError,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::JobObjects::{
@@ -15,7 +16,6 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
@@ -28,18 +28,11 @@ const TREE_KILLED: u32 = 1;
 const BREAKAWAY: u32 = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
 
 pub struct Job {
-    handle: HANDLE,
+    /// The job `CreateJobObjectW` returned. Clones share that kernel handle.
+    /// It closes when the last clone drops, which is when
+    /// `KILL_ON_JOB_CLOSE` fires.
+    handle: SharedHandle,
     enforcement: Enforcement,
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        if !self.handle.is_null() {
-            // The handle is the one CreateJobObjectW returned to this object.
-            unsafe { CloseHandle(self.handle) };
-            self.handle = std::ptr::null_mut();
-        }
-    }
 }
 
 impl Job {
@@ -53,8 +46,8 @@ impl Job {
         // Clear the last error first so a stale ERROR_ALREADY_EXISTS cannot
         // be read as a name collision.
         unsafe { SetLastError(0) };
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), name_ptr) };
-        if handle.is_null() {
+        let created = unsafe { CreateJobObjectW(std::ptr::null(), name_ptr) };
+        if created.is_null() {
             return Err(ContainmentError::Create);
         }
         if !name_ptr.is_null() {
@@ -62,10 +55,13 @@ impl Job {
             // when the name is taken. That handle is not a new job.
             let existing = unsafe { GetLastError() };
             if existing == ERROR_ALREADY_EXISTS {
-                unsafe { CloseHandle(handle) };
+                unsafe { CloseHandle(created) };
                 return Err(ContainmentError::NameInUse);
             }
         }
+        // `created` is a new job this call owns. The shared handle closes it.
+        let handle = SharedHandle::new(unsafe { OwnedHandle::from_raw_handle(created) });
+        let raw = handle.as_raw_handle();
 
         let mut flags = 0;
         if policy.kill_on_close {
@@ -75,45 +71,29 @@ impl Job {
             Some(bytes) => {
                 let cap = match usize::try_from(bytes) {
                     Ok(cap) => cap,
-                    Err(_) => {
-                        unsafe { CloseHandle(handle) };
-                        return Err(ContainmentError::CapTooLarge);
-                    }
+                    Err(_) => return Err(ContainmentError::CapTooLarge),
                 };
                 flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
                 Some(cap)
             }
             None => None,
         };
-        if let Err(error) = set_limits(handle, flags, memory) {
-            unsafe { CloseHandle(handle) };
-            return Err(error);
-        }
-        let read_back = match query_limits(handle) {
-            Ok(info) => info,
-            Err(error) => {
-                unsafe { CloseHandle(handle) };
-                return Err(error);
-            }
-        };
+        set_limits(raw, flags, memory)?;
+        let read_back = query_limits(raw)?;
         let got = read_back.BasicLimitInformation.LimitFlags;
-        if got & BREAKAWAY != 0 || got & JOB_OBJECT_LIMIT_AFFINITY != 0 {
-            unsafe { CloseHandle(handle) };
-            return Err(if got & BREAKAWAY != 0 {
-                ContainmentError::BreakawayEnabled
-            } else {
-                ContainmentError::Limit
-            });
+        if got & BREAKAWAY != 0 {
+            return Err(ContainmentError::BreakawayEnabled);
+        }
+        if got & JOB_OBJECT_LIMIT_AFFINITY != 0 {
+            return Err(ContainmentError::Limit);
         }
         if policy.kill_on_close && got & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0 {
-            unsafe { CloseHandle(handle) };
             return Err(ContainmentError::Limit);
         }
         let memory_cap = match memory {
             None => CapReport::NotRequested,
             Some(cap) => {
                 if read_back.JobMemoryLimit != cap || got & JOB_OBJECT_LIMIT_JOB_MEMORY == 0 {
-                    unsafe { CloseHandle(handle) };
                     return Err(ContainmentError::Limit);
                 }
                 CapReport::Applied
@@ -141,10 +121,6 @@ impl Job {
         self.enforcement
     }
 
-    pub fn raw_handle(&self) -> HANDLE {
-        self.handle
-    }
-
     pub fn add(&mut self, pid: u32) -> Result<(), ContainmentError> {
         let access = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
         // The handle is closed before this function returns, on every path.
@@ -154,7 +130,7 @@ impl Job {
         }
         let mut already = 0;
         let queried = unsafe { IsProcessInJob(process, std::ptr::null_mut(), &mut already) };
-        let assigned = unsafe { AssignProcessToJobObject(self.handle, process) };
+        let assigned = unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), process) };
         // Read the assign failure before CloseHandle replaces the last error.
         let denied = if assigned == 0 {
             unsafe { GetLastError() }
@@ -174,7 +150,7 @@ impl Job {
     pub fn kill_tree(&mut self) -> Result<(), ContainmentError> {
         // The handle is the job this object created. The status is the one
         // every process in the tree receives.
-        let killed = unsafe { TerminateJobObject(self.handle, TREE_KILLED) };
+        let killed = unsafe { TerminateJobObject(self.handle.as_raw_handle(), TREE_KILLED) };
         if killed == 0 {
             Err(ContainmentError::Kill)
         } else {
@@ -184,12 +160,14 @@ impl Job {
 
     #[cfg(test)]
     pub fn limit_flags(&self) -> Result<u32, ContainmentError> {
-        Ok(query_limits(self.handle)?.BasicLimitInformation.LimitFlags)
+        Ok(query_limits(self.handle.as_raw_handle())?
+            .BasicLimitInformation
+            .LimitFlags)
     }
 
     #[cfg(test)]
     pub fn memory_limit(&self) -> Result<usize, ContainmentError> {
-        Ok(query_limits(self.handle)?.JobMemoryLimit)
+        Ok(query_limits(self.handle.as_raw_handle())?.JobMemoryLimit)
     }
 }
 
@@ -239,83 +217,97 @@ fn query_limits(handle: HANDLE) -> Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 
     }
 }
 
-/// Duplicate of the armed job. Drop of the job closes its own handle and
-/// must not close this one while the handler can still call
-/// `TerminateJobObject`.
-static ARMED_JOB: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
-static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-/// Record a duplicate of `handle` and install the console handler if this
-/// process has not already armed a run.
-///
-/// A second run does not replace the recorded handle. The handler terminates
-/// the recorded job and returns without ending this process, so the thread
-/// that waited can still reap and join.
-pub fn arm_stop(handle: HANDLE) -> Option<HANDLE> {
-    if handle.is_null() {
-        return None;
-    }
-    let mut duplicate = std::ptr::null_mut();
-    let copied = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            handle,
-            GetCurrentProcess(),
-            &mut duplicate,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if copied == 0 || duplicate.is_null() {
-        return None;
-    }
-    if ARMED_JOB
-        .compare_exchange(
-            std::ptr::null_mut(),
-            duplicate,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        unsafe { CloseHandle(duplicate) };
-        return None;
-    }
-    if HANDLER_INSTALLED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        unsafe { SetConsoleCtrlHandler(Some(console_stop), 1) };
-    }
-    Some(duplicate)
+struct Armed {
+    job: Option<SharedHandle>,
+    handler_installed: bool,
 }
 
-/// Close `handle` only when it is still the recorded duplicate. Another
-/// run's duplicate is left in place.
-pub fn disarm_stop(handle: HANDLE) {
-    if ARMED_JOB
-        .compare_exchange(
-            handle,
-            std::ptr::null_mut(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok()
-        && !handle.is_null()
-    {
-        unsafe { CloseHandle(handle) };
+fn slot() -> &'static Mutex<Armed> {
+    static SLOT: Mutex<Armed> = Mutex::new(Armed {
+        job: None,
+        handler_installed: false,
+    });
+    &SLOT
+}
+
+fn lock() -> MutexGuard<'static, Armed> {
+    slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// One reference to the armed job. The kernel handle stays open while any
+/// clone, including the [`Job`], still exists.
+#[derive(Clone)]
+pub struct StopToken(SharedHandle);
+
+impl StopToken {
+    #[cfg(test)]
+    pub(super) fn from_job(job: &Job) -> Self {
+        Self(job.handle.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn still_open(&self) -> bool {
+        query_limits(self.0.as_raw_handle()).is_ok()
+    }
+}
+
+/// Record a reference to `job` and install the console handler if this
+/// process has not already armed a run.
+///
+/// The lock is held only while that reference is taken. A second run does
+/// not replace the recorded job. The handler terminates the recorded job and
+/// returns without ending this process, so the thread that waited can still
+/// reap and join.
+pub fn arm_stop(job: &Job) -> Option<StopToken> {
+    let mut armed = lock();
+    if armed.job.is_some() {
+        return None;
+    }
+    if !armed.handler_installed {
+        // Install before publishing so a handler that starts during install
+        // waits on this lock and then sees the job.
+        let installed = unsafe { SetConsoleCtrlHandler(Some(console_stop), 1) };
+        if installed == 0 {
+            return None;
+        }
+        armed.handler_installed = true;
+    }
+    let share = job.handle.clone();
+    armed.job = Some(share.clone());
+    Some(StopToken(share))
+}
+
+/// Drop the recorded reference when it is this run's. Another run's
+/// reference is left in place. The kernel handle stays open while `token`
+/// or the [`Job`] still holds one.
+pub fn disarm_stop(token: &StopToken) {
+    let mut armed = lock();
+    let matches = armed
+        .job
+        .as_ref()
+        .is_some_and(|job| job.same_handle(&token.0));
+    if matches {
+        armed.job = None;
     }
 }
 
 unsafe extern "system" fn console_stop(ctrl: u32) -> i32 {
-    if ctrl == CTRL_C_EVENT || ctrl == CTRL_BREAK_EVENT {
-        let handle = ARMED_JOB.load(Ordering::Acquire);
-        if !handle.is_null() {
-            // The recorded value is a live duplicate of the armed job.
-            unsafe { TerminateJobObject(handle, TREE_KILLED) };
-        }
-        return 1;
+    if ctrl != CTRL_C_EVENT && ctrl != CTRL_BREAK_EVENT {
+        return 0;
     }
-    0
+    let job = {
+        let armed = lock();
+        armed.job.clone()
+    };
+    match job {
+        Some(job) => {
+            // The clone keeps the kernel handle alive for this call. The
+            // slot lock is not held across it.
+            unsafe { TerminateJobObject(job.as_raw_handle(), TREE_KILLED) };
+            1
+        }
+        None => 0,
+    }
 }

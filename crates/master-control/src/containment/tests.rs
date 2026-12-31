@@ -177,6 +177,27 @@ fn killing_an_empty_tree_succeeds_twice() {
 
 #[cfg(windows)]
 #[test]
+fn the_stop_slot_shares_the_job_and_a_clone_outlives_disarm() {
+    let job = super::job::Job::create(&policy(None, false, None, false)).unwrap();
+    let other = super::job::Job::create(&policy(None, false, None, false)).unwrap();
+    let first = super::job::arm_stop(&job).expect("arm");
+    assert!(super::job::arm_stop(&job).is_none());
+    let kept = first.clone();
+    super::job::disarm_stop(&super::job::StopToken::from_job(&other));
+    assert!(
+        super::job::arm_stop(&job).is_none(),
+        "a different job cleared the armed one"
+    );
+    super::job::disarm_stop(&first);
+    drop(first);
+    assert!(kept.still_open());
+    let second = super::job::arm_stop(&job).expect("rearm");
+    super::job::disarm_stop(&second);
+    assert!(kept.still_open());
+}
+
+#[cfg(windows)]
+#[test]
 fn breakaway_bits_stay_clear_and_a_cap_is_the_cap_read_back() {
     use windows_sys::Win32::System::JobObjects::{
         JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY,

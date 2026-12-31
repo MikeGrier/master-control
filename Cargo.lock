@@ -80,6 +80,7 @@ dependencies = [
  "libc",
  "serde_json",
  "sha2",
+ "win-shared-os-owned-handle",
  "windows-sys",
 ]
 
@@ -182,6 +183,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "win-shared-os-owned-handle"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2b59af67831285aa278b195c524e8a9d1532c90be9cc9c91e7bebf43561218"
 
 [[package]]
 name = "windows-link"
