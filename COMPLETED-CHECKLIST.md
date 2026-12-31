@@ -165,3 +165,61 @@ TLC's exit is the process exit. A start that produces no exit is
 refusal is exit 2, does not start `java`, and does not create the scratch
 directory. That refusal is not TLC itself exiting 2. The decision is
 [design-notes.md](design-notes.md) under "Foreground command".
+
+## Moved 2026-12-30 -- Witness spec
+
+### <a id="pt-10"></a>PT-10 -- Add a witness spec that is not the queue model. *(completed 2026-12-30 23:13:54 -05:00)*
+
+- [x] **PT-10** -- Add a witness spec that is not the queue model. One
+  configuration whose invariant holds. One configuration that must violate,
+  with that outcome stated in its header comment. Place them under
+  `crates/master-control/spec/` with a sibling `.cfg`, the layout in
+  [.github/instructions/tla.instructions.md](.github/instructions/tla.instructions.md).
+
+[Witness.tla](crates/master-control/spec/Witness.tla) is a finite counter.
+[Witness.cfg](crates/master-control/spec/Witness.cfg) checks `Bound`, which
+holds. [Witness-violate.cfg](crates/master-control/spec/Witness-violate.cfg)
+checks `StillBelow` and its header requires TLC to report that invariant
+violated. The decision is [design-notes.md](design-notes.md) under
+"Witness spec".
+
+## Moved 2026-12-30 -- Witness runs
+
+### <a id="pt-11"></a>PT-11 -- Run both witness configurations with `tlc run`. *(completed 2026-12-30 23:18:21 -05:00)*
+
+- [x] **PT-11** -- Run both witness configurations with `tlc run`. A holding
+  configuration that fails, or a violating configuration that passes, is a
+  runner defect. Fix the runner before writing the queue model.
+
+[Witness.cfg](crates/master-control/spec/Witness.cfg) held: the command
+printed `pass` and exited 0. [Witness-violate.cfg](crates/master-control/spec/Witness-violate.cfg)
+failed as required: TLC reported `StillBelow` violated, and the command
+printed `safety-violation` and exited 12. No runner defect. The two
+configurations did not share a log or a state directory, and TLC wrote no
+trace-explorer spec beside the spec.
+
+## Moved 2026-12-30 -- Queue safety core
+
+### <a id="pt-12"></a>PT-12 -- Write the queue safety core, step 1 only. *(completed 2026-12-30 23:21:04 -05:00)*
+
+- [x] **PT-12** -- Write the queue safety core, step 1 only, as
+  `crates/master-control/spec/Queue.tla` with sibling `Queue.cfg`. The actions
+  are fetch, an unpushed claim, an accepted push, and a rejected push. A host
+  owns an item only when the remote claim names it. A rejected push does not
+  confer ownership. This step has no lease, no grace, no slot, and no merge.
+
+[Queue.tla](crates/master-control/spec/Queue.tla) is that core.
+[Queue.cfg](crates/master-control/spec/Queue.cfg) is three hosts and one item.
+`Ownership` is the invariant. The decision is [design-notes.md](design-notes.md)
+under "Queue safety core".
+
+## Moved 2026-12-30 -- Queue ownership check
+
+### <a id="pt-13"></a>PT-13 -- Run `Queue.cfg` with `tlc run`. The ownership invariant must hold. *(completed 2026-12-30 23:21:43 -05:00)*
+
+- [x] **PT-13** -- Run `Queue.cfg` with `tlc run`. The ownership invariant must
+  hold. Do not add the later queue steps in this run.
+
+[Queue.cfg](crates/master-control/spec/Queue.cfg) held. The command printed
+`pass` and exited 0. `Ownership` was not violated. No later queue step was
+added for this run.

@@ -211,6 +211,10 @@ upload prebuilt binaries, so `cargo binstall` has no asset until that exists.
 
 ## Plan: a TLA+ model of the queue
 
+> **SUPERSEDED in part, 2026-12-30, by "Queue safety core".** The sentence
+> below that no spec is written yet is no longer true of step 1. The rest of
+> this plan is the plan for the later steps.
+
 The git queue is the protocol worth checking before any worker is written. TLC
 checking that model does not depend on the queue implementation. The
 implementation is what the model is about. The infrastructure that runs the
@@ -515,3 +519,34 @@ refusal is exit 2, does not start `java`, and does not create the scratch
 directory. That refusal is not TLC itself exiting 2.
 
 `publish` stays false. This punch-through does not publish the crate.
+
+## Witness spec
+
+The command's own check is [Witness.tla](crates/master-control/spec/Witness.tla),
+with [Witness.cfg](crates/master-control/spec/Witness.cfg) and
+[Witness-violate.cfg](crates/master-control/spec/Witness-violate.cfg). It is a
+finite counter. It is not the queue model.
+
+`Witness.cfg` checks `Bound`. The counter never passes 2, and the last state
+stutters, so the run is not a deadlock. The header requires every invariant
+and property to hold.
+
+`Witness-violate.cfg` checks `StillBelow`. The counter reaches 2, so that
+invariant fails. The header requires TLC to report `StillBelow` violated.
+
+A holding configuration that fails, or a violating configuration that passes,
+is a runner defect. It is fixed before the queue model is blamed.
+
+## Queue safety core
+
+[Queue.tla](crates/master-control/spec/Queue.tla) is the remote ref and each
+host's view of it. [Queue.cfg](crates/master-control/spec/Queue.cfg) is three
+hosts and one item.
+
+The actions are fetch, one unpushed claim, an accepted push, and a rejected
+push. A push is accepted only when its parent is the current tip and the item
+is unclaimed. The accepting host believes it owns the item in that same step.
+A rejected push discards the commit and does not change belief.
+
+A host owns an item only when the remote claim names it. That is `Ownership`.
+This step has no lease, no grace, no slot, and no merge.

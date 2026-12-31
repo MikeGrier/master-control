@@ -46,24 +46,13 @@ The witness spec proves the command. The queue spec is the first protocol
 check. A failure of the witness is a runner defect, and it is fixed before
 the queue model is blamed.
 
-- [ ] **PT-10** -- Add a witness spec that is not the queue model. One
-  configuration whose invariant holds. One configuration that must violate,
-  with that outcome stated in its header comment. Place them under
-  `crates/master-control/spec/` with a sibling `.cfg`, the layout in
-  [.github/instructions/tla.instructions.md](.github/instructions/tla.instructions.md).
+- [x] **PT-10** -- Add a witness spec that is not the queue model. -> [completed 2026-12-30](COMPLETED-CHECKLIST.md#pt-10)
 
-- [ ] **PT-11** -- Run both witness configurations with `tlc run`. A holding
-  configuration that fails, or a violating configuration that passes, is a
-  runner defect. Fix the runner before writing the queue model.
+- [x] **PT-11** -- Run both witness configurations with `tlc run`. -> [completed 2026-12-30](COMPLETED-CHECKLIST.md#pt-11)
 
-- [ ] **PT-12** -- Write the queue safety core, step 1 only, as
-  `crates/master-control/spec/Queue.tla` with sibling `Queue.cfg`. The actions
-  are fetch, an unpushed claim, an accepted push, and a rejected push. A host
-  owns an item only when the remote claim names it. A rejected push does not
-  confer ownership. This step has no lease, no grace, no slot, and no merge.
+- [x] **PT-12** -- Write the queue safety core, step 1 only. -> [completed 2026-12-30](COMPLETED-CHECKLIST.md#pt-12)
 
-- [ ] **PT-13** -- Run `Queue.cfg` with `tlc run`. The ownership invariant must
-  hold. Do not add the later queue steps in this run.
+- [x] **PT-13** -- Run `Queue.cfg` with `tlc run`. The ownership invariant must hold. -> [completed 2026-12-30](COMPLETED-CHECKLIST.md#pt-13)
 
 ## M3+ -- After the punch-through
 
