@@ -286,8 +286,26 @@ impl Drop for ForegroundStop {
     }
 }
 
+/// Resume `pid` unless this reservation is already claimed.
+///
+/// A stop claimed before the process was in the job has already terminated
+/// that empty job. Assignment can still succeed after that. This refuses to
+/// resume, and kills the job the process is now in.
 #[cfg(windows)]
-pub(crate) use job::resume_primary_thread;
+pub(crate) fn resume_member_unless_stopped(containment: &mut Containment, pid: u32) -> bool {
+    if stop_phase::stop_requested() {
+        let _ = containment.kill_tree();
+        return false;
+    }
+    if !job::resume_primary_thread(pid) {
+        return false;
+    }
+    if stop_phase::stop_requested() {
+        let _ = containment.kill_tree();
+        return false;
+    }
+    true
+}
 
 #[cfg(unix)]
 pub use process_group::enter_own_process_group;

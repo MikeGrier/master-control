@@ -138,11 +138,12 @@ where
         let waited = child.wait();
         containment.reap_tree();
         let stopped = stop.finish_wait();
-        drop(stop);
-        // Kill any descendant that still holds a pipe, then let the scope
-        // join the copiers. The kill is not TLC's exit: `java` has already
-        // been waited.
+        // The tree is killed before the reservation is released. A signal
+        // after that release has the previous disposition, and the recorded
+        // tree is already dead. Both drops stay inside this scope, so the
+        // copiers are still joined after the pipes close.
         drop(containment);
+        drop(stop);
         (waited, stopped)
     });
     match status {
@@ -216,7 +217,7 @@ fn spawn_in(
         return Err(StartError::Containment(error));
     }
     #[cfg(windows)]
-    if !crate::containment::resume_primary_thread(child.id()) {
+    if !crate::containment::resume_member_unless_stopped(containment, child.id()) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(StartError::Spawn);

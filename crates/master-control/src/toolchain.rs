@@ -255,11 +255,10 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Reserved before spawn. The probe is in its own group, so a console stop
-    // does not reach it unless this handler kills that group. The guard is
-    // held through the wait and the pipe readers, then dropped so the
-    // previous dispositions are restored before a later launch.
-    #[cfg(unix)]
+    // Reserved before spawn. The probe is in its own tree, so a console stop
+    // does not reach it unless this handler kills that tree. The guard is
+    // held through the wait and the pipe readers. A claimed stop is
+    // cancellation: the child's status does not authorize a launch.
     let stop = containment
         .reserve_foreground_stop()
         .ok_or(ResolveError::Probe)?;
@@ -292,7 +291,7 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
         stop.publish_group(pgid);
     }
     #[cfg(windows)]
-    if !crate::containment::resume_primary_thread(child.id()) {
+    if !crate::containment::resume_member_unless_stopped(&mut containment, child.id()) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(ResolveError::Probe);
@@ -357,7 +356,14 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
             }
         }
     })?;
-    #[cfg(unix)]
+    // Read the claim before the guard restores the previous disposition.
+    // A descendant that kept a pipe open can still be alive after the
+    // version child has exited. A claimed stop kills that tree and does
+    // not let the captured text start TLC.
+    if stop.finish_wait() {
+        let _ = containment.kill_tree();
+        return Err(ResolveError::Probe);
+    }
     drop(stop);
     if !status.success() {
         return Err(ResolveError::Probe);

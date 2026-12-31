@@ -295,6 +295,11 @@ pub fn disarm_stop(token: &StopToken) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn deliver_console_stop() -> i32 {
+    unsafe { console_stop(CTRL_C_EVENT) }
+}
+
 unsafe extern "system" fn console_stop(ctrl: u32) -> i32 {
     if ctrl != CTRL_C_EVENT && ctrl != CTRL_BREAK_EVENT {
         return 0;

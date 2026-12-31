@@ -21,6 +21,20 @@ pub(super) fn stop_requested() -> bool {
     PHASE.load(Ordering::Acquire) == STOPPED
 }
 
+/// Whether this reservation is already claimed.
+///
+/// A compare-exchange of `WAITING` with itself, not a load. It meets
+/// `claim_stop` on this atomic. A successful exchange means the phase was
+/// waiting; `Err(STOPPED)` means the handler already claimed it. Unix publish
+/// is the caller: it and the handler meet on this word.
+#[cfg(unix)]
+pub(super) fn observe_claimed() -> bool {
+    matches!(
+        PHASE.compare_exchange(WAITING, WAITING, Ordering::AcqRel, Ordering::Acquire),
+        Err(STOPPED)
+    )
+}
+
 /// Claim the stop only from a waiting run. A reap that already won stays the
 /// process exit. A signal after that reap may still kill descendants; it does
 /// not rewrite the ending.

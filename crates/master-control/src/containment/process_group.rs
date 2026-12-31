@@ -1,7 +1,7 @@
 // Copyright (c) Michael Grier.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{ContainmentError, Enforcement, Policy, process_group_enforcement};
 
@@ -96,7 +96,15 @@ pub unsafe fn enter_own_process_group() -> std::io::Result<()> {
     // exchange fails unless this process reserved the record, so a child that
     // was not reserved does not replace another run.
     let pid = unsafe { libc::getpid() };
-    let _ = ARMED_PGID.compare_exchange(RESERVED, pid, Ordering::AcqRel, Ordering::Acquire);
+    let word = SLOT.load(Ordering::Acquire);
+    if state(word) == RESERVED {
+        let _ = SLOT.compare_exchange(
+            word,
+            pack(generation(word), pid),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
     Ok(())
 }
 
@@ -104,10 +112,43 @@ pub unsafe fn enter_own_process_group() -> std::io::Result<()> {
 const FREE: i32 = 0;
 /// Reserved before the group is published. Not a group id.
 const RESERVED: i32 = -1;
+/// Reserved, and this reservation's stop is already claimed.
+const RESERVED_STOP: i32 = -2;
+/// A handler holds the reserved word until its claim returns.
+const RESERVED_BUSY: i32 = -3;
+/// A published id is below this bit. The handler sets it while it claims.
+const BUSY_BIT: i32 = 1 << 30;
+/// A published id whose stop is already claimed.
+const STOP_BIT: i32 = 1 << 29;
 
-/// One armed foreground run per process. A second run does not replace the
-/// recorded group: the handler would otherwise kill the wrong tree.
-static ARMED_PGID: AtomicI32 = AtomicI32::new(FREE);
+/// One armed foreground run per process. The high half is the reservation's
+/// generation. The low half is the state. A second run does not replace the
+/// recorded group: its compare-exchange fails against the current word.
+static SLOT: AtomicU64 = AtomicU64::new(0);
+
+fn generation(word: u64) -> u32 {
+    (word >> 32) as u32
+}
+
+fn state(word: u64) -> i32 {
+    word as u32 as i32
+}
+
+fn pack(generation: u32, state: i32) -> u64 {
+    ((generation as u64) << 32) | (state as u32 as u64)
+}
+
+fn is_busy(state: i32) -> bool {
+    state == RESERVED_BUSY || (state > 0 && state & BUSY_BIT != 0)
+}
+
+fn published_pgid(state: i32) -> i32 {
+    if state <= 0 {
+        return 0;
+    }
+    let pgid = state & !BUSY_BIT & !STOP_BIT;
+    if pgid > 0 { pgid } else { 0 }
+}
 
 /// Dispositions the reservation replaced. The handler does not read them.
 struct Saved {
@@ -133,8 +174,13 @@ impl Drop for StopReservation {
 /// A second reservation fails. The caller does not spawn in that case.
 pub fn reserve_stop() -> Option<StopReservation> {
     let mut saved = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
-    if ARMED_PGID
-        .compare_exchange(FREE, RESERVED, Ordering::AcqRel, Ordering::Acquire)
+    let word = SLOT.load(Ordering::Acquire);
+    if state(word) != FREE {
+        return None;
+    }
+    let reserved = pack(generation(word).wrapping_add(1), RESERVED);
+    if SLOT
+        .compare_exchange(word, reserved, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return None;
@@ -143,7 +189,12 @@ pub fn reserve_stop() -> Option<StopReservation> {
     // arrives on the new disposition can be claimed.
     super::stop_phase::begin();
     let Some(previous) = install_stop_handler() else {
-        ARMED_PGID.store(FREE, Ordering::Release);
+        let _ = SLOT.compare_exchange(
+            reserved,
+            pack(generation(reserved), FREE),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         super::stop_phase::reset();
         return None;
     };
@@ -153,35 +204,65 @@ pub fn reserve_stop() -> Option<StopReservation> {
 
 /// Publish `pgid` when this process still holds the reservation.
 ///
-/// A stop claimed while the group was unnamed is applied here. The store
-/// happens before that check, and the handler's claim happens before it
-/// reloads the record, so one of the two sides observes the other.
+/// A stop claimed while the group was unnamed is applied here. The claim is
+/// a compare-exchange of this reservation's word, so a handler that observed
+/// an earlier word cannot make this publish kill a different run.
 pub fn publish_stop(pgid: i32) {
     if pgid <= 0 {
         return;
     }
-    if ARMED_PGID
-        .compare_exchange(RESERVED, pgid, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    if super::stop_phase::stop_requested() {
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
+    loop {
+        let word = SLOT.load(Ordering::Acquire);
+        let current = state(word);
+        if current == RESERVED || current == RESERVED_STOP {
+            let published = if current == RESERVED_STOP {
+                pgid | STOP_BIT
+            } else {
+                pgid
+            };
+            let next = pack(generation(word), published);
+            if SLOT
+                .compare_exchange(word, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            if published & STOP_BIT != 0 || super::stop_phase::observe_claimed() {
+                kill_group(pgid);
+            }
+            return;
         }
+        if current == RESERVED_BUSY {
+            std::hint::spin_loop();
+            continue;
+        }
+        return;
     }
 }
 
 fn release_stop() {
     let mut saved = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
-    let armed = ARMED_PGID.load(Ordering::Acquire);
-    if armed != RESERVED && armed <= 0 {
-        return;
+    loop {
+        let word = SLOT.load(Ordering::Acquire);
+        let current = state(word);
+        if current == FREE {
+            return;
+        }
+        // A handler that won its compare-exchange still holds the word. Wait
+        // so its claim lands on this reservation, then free it.
+        if is_busy(current) {
+            std::hint::spin_loop();
+            continue;
+        }
+        let freed = pack(generation(word), FREE);
+        if SLOT
+            .compare_exchange(word, freed, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            continue;
+        }
+        break;
     }
-    // Free before restore. A handler that has not loaded the id yet does not
-    // kill, and a new reservation cannot take the lock until restore returns.
-    ARMED_PGID.store(FREE, Ordering::Release);
     if let Some(previous) = saved.take() {
         restore_stop_handler(&previous);
     }
@@ -241,25 +322,84 @@ fn restore_stop_handler(saved: &Saved) {
 }
 
 pub(super) extern "C" fn stop_handler(_signal: i32) {
-    let pgid = ARMED_PGID.load(Ordering::Acquire);
-    if pgid > 0 {
-        let _ = super::stop_phase::claim_stop();
-        kill_if_still(pgid);
+    apply_stop(SLOT.load(Ordering::Acquire));
+}
+
+/// Claim the observed reservation, or do nothing if that reservation is gone.
+///
+/// The compare-exchange is the claim. A word from an earlier reservation does
+/// not match, so this does not claim whatever reserved the record since, and
+/// it does not kill a group id that reservation no longer owns.
+fn apply_stop(word: u64) {
+    let current = state(word);
+    if current == RESERVED {
+        let busy = pack(generation(word), RESERVED_BUSY);
+        match SLOT.compare_exchange(word, busy, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                let _ = super::stop_phase::claim_stop();
+                let restored = pack(generation(word), RESERVED_STOP);
+                let _ = SLOT.compare_exchange(busy, restored, Ordering::AcqRel, Ordering::Acquire);
+                kill_published_same_generation(word);
+            }
+            Err(now) => {
+                if generation(now) == generation(word) && published_pgid(state(now)) > 0 {
+                    claim_published(now);
+                }
+            }
+        }
         return;
     }
-    // The group is not published yet. Claim the stop and do not chain: the
-    // saved disposition may be the default, and chaining it would kill this
-    // process while the child is still alive. Publish applies the claim.
-    if pgid == RESERVED {
-        let _ = super::stop_phase::claim_stop();
-        kill_if_still(ARMED_PGID.load(Ordering::Acquire));
+    if current == RESERVED_STOP {
+        kill_published_same_generation(word);
+        return;
+    }
+    claim_published(word);
+}
+
+fn claim_published(word: u64) {
+    let pgid = published_pgid(state(word));
+    if pgid == 0 || state(word) & BUSY_BIT != 0 {
+        return;
+    }
+    let busy = pack(generation(word), pgid | BUSY_BIT | (state(word) & STOP_BIT));
+    if SLOT
+        .compare_exchange(word, busy, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = super::stop_phase::claim_stop();
+    kill_group(pgid);
+    let restored = pack(generation(word), pgid | STOP_BIT);
+    let _ = SLOT.compare_exchange(busy, restored, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn kill_published_same_generation(observed: u64) {
+    let now = SLOT.load(Ordering::Acquire);
+    if generation(now) != generation(observed) {
+        return;
+    }
+    let pgid = published_pgid(state(now));
+    if pgid > 0 {
+        kill_group(pgid);
     }
 }
 
-fn kill_if_still(pgid: i32) {
-    if pgid > 0 && ARMED_PGID.load(Ordering::Acquire) == pgid {
+fn kill_group(pgid: i32) {
+    if pgid > 0 {
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn armed_word() -> u64 {
+    SLOT.load(Ordering::Acquire)
+}
+
+/// Apply a previously observed reservation word, as a handler does.
+#[cfg(test)]
+pub(super) fn apply_observed(word: u64) {
+    apply_stop(word);
 }

@@ -312,3 +312,107 @@ fn spawn_sleeper() -> std::process::Child {
         command.spawn().expect("sleep")
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_stale_reservation_word_does_not_claim_the_next_run() {
+    let _slot = super::stop_slot_test_lock();
+    let held = super::process_group::reserve_stop().expect("reserve");
+    let stale = super::process_group::armed_word();
+    drop(held);
+    let held = super::process_group::reserve_stop().expect("reserve again");
+    super::process_group::apply_observed(stale);
+    assert!(!super::stop_phase::stop_requested());
+    drop(held);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_claimed_while_reserved_kills_the_published_group() {
+    let _slot = super::stop_slot_test_lock();
+    let mut command = std::process::Command::new("sleep");
+    command.arg("2");
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| super::enter_own_process_group());
+    }
+    let mut child = command.spawn().expect("sleep");
+    let held = super::process_group::reserve_stop().expect("reserve");
+    super::process_group::stop_handler(libc::SIGINT);
+    let pgid = i32::try_from(child.id()).expect("pid fits");
+    super::process_group::publish_stop(pgid);
+    let status = child.wait().expect("child wait");
+    assert!(!status.success(), "published group was not killed");
+    drop(held);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_claimed_stop_before_resume_does_not_start_the_process() {
+    let _slot = super::stop_slot_test_lock();
+    let mut created = Containment::create(Policy::foreground()).unwrap();
+    let stop = created.reserve_foreground_stop().expect("reserve");
+    assert_eq!(super::job::deliver_console_stop(), 1);
+    assert!(stop.stop_requested());
+    let mut child = spawn_suspended_sleeper();
+    match created.add(child.id()) {
+        Ok(()) => {
+            assert!(!super::resume_member_unless_stopped(
+                &mut created,
+                child.id()
+            ));
+            let status = child.wait().expect("child wait");
+            assert!(!status.success(), "suspended process was not killed");
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    drop(stop);
+}
+
+#[cfg(windows)]
+#[test]
+fn resume_starts_the_process_when_no_stop_is_claimed() {
+    let _slot = super::stop_slot_test_lock();
+    let mut created = Containment::create(Policy::foreground()).unwrap();
+    let stop = created.reserve_foreground_stop().expect("reserve");
+    let mut child = spawn_suspended_sleeper();
+    match created.add(child.id()) {
+        Ok(()) => {
+            assert!(super::resume_member_unless_stopped(
+                &mut created,
+                child.id()
+            ));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(child.try_wait().expect("try_wait").is_none());
+            created.kill_tree().unwrap();
+            let status = child.wait().expect("child wait");
+            assert!(!status.success());
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    drop(stop);
+}
+
+#[cfg(windows)]
+fn spawn_suspended_sleeper() -> std::process::Child {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED};
+
+    let mut command = std::process::Command::new("ping");
+    command.args(["-n", "8", "127.0.0.1"]);
+    command.creation_flags(CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB);
+    if let Ok(child) = command.spawn() {
+        return child;
+    }
+    std::process::Command::new("ping")
+        .args(["-n", "8", "127.0.0.1"])
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .expect("ping")
+}

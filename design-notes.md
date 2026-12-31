@@ -643,6 +643,8 @@ A TLC log is created with `create_new` and its state directory with `create_dir`
 
 ## Stop exclusion
 
+> **SUPERSEDED in part, 2026-12-31, by `Stop reservation identity`.** The claim is a compare-exchange of the reservation word the handler observed. A load of the group id, and a later load of the phase, are not that claim. Read `Stop reservation identity` before acting on the publish and release sentences below.
+
 The handler does not read saved dispositions and does not chain them. Install and restore run under one lock. A new reservation cannot begin until that restore has finished, because it needs the same lock and the process-wide record is not free until then.
 
 Saved dispositions are an `Option` owned by that lock. The handler never names them. There is no pointer for it to check.
@@ -650,3 +652,17 @@ Saved dispositions are an `Option` owned by that lock. The handler never names t
 A stop while the group is reserved and not yet published is claimed and is not chained. Chaining the saved default would kill this process while the child is still alive. Publish stores the group id, then kills that group if the stop was claimed. The handler's claim is before it reloads the record, and the store is before publish checks the claim, so one of the two sides observes the other. The parent publishes after assignment. The child's exchange updates only the child's copy.
 
 Release stores free before it restores, still holding the lock. A handler that has not yet loaded the id does not kill. A handler kills only a positive group id that is still the armed id.
+
+## Stop reservation identity
+
+One process has one foreground reservation. The record is one atomic word. The high half is the reservation's generation. The low half is its state: free, reserved, reserved and already claimed, or a published group id. A published id may also be marked claimed, or held while the handler claims it.
+
+A reservation claims the word with a compare-exchange of the exact word it observed, including that generation. A word from an earlier reservation does not match. The handler does not claim the run that reserved since, and it does not kill a group id that reservation no longer owns. A reused process id is not a match.
+
+The handler and publish meet on that word. Publish stores the group id only by exchanging the reserved word. If the stop is already claimed, publish kills that group. If it is not, publish exchanges the phase from waiting to waiting. That exchange meets the handler's claim on the phase, so one side observes the other. A load is not that meeting, and neither is an operation a compiler can turn into a load.
+
+Release waits while the handler holds the word, then exchanges that word for free. It does not store free over a word it has not observed. The generation stays with the freed word, so the next reservation takes a new one.
+
+A Windows process is resumed only after it is in the job, and only when the reservation is not already claimed. A stop claimed before assignment has terminated an empty job. Assignment can still succeed. The resume is refused, and the job the process is now in is killed.
+
+The Java probe reads the claim before it releases the reservation. A claimed stop is cancellation. The version child's status and the captured text do not start TLC. The containment object is dropped before the reservation, so a signal after the reservation is gone has the previous disposition and the tree is already dead.
