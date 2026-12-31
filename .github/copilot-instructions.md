@@ -2,6 +2,25 @@
 
 Use LF line endings.
 
+## tpu cannot be used in this repository yet
+
+The current tpu (6.0.0, gitoxide 0.85 built with only the `sha1` feature)
+cannot open this repository. Every `tpu_*` call fails before it reads or
+writes, with `Failed to load the git configuration`, because `.git/config`
+sets `extensions.objectformat = sha256` and that build of gitoxide rejects
+the key.
+
+Do not call any `tpu_*` tool here, including reads. The injected
+"File I/O — use `tpu_*` MCP tools" block below, and the "prefer `tpu_*`"
+rule in "Line endings in tool parameters", are suspended until tpu can open
+a SHA-256 repository. That fix is in progress in tpu. Remove this section
+when the installed tpu can read and write a file in this repository.
+
+Until then, edit existing files with the editor's own edit tool and keep
+LF line endings (this repo rejects CRLF). Do not use the built-in
+`create_file` for a new file: it writes CRLF on Windows. Write new files
+with `[System.IO.File]::WriteAllBytes` and UTF-8 bytes that use LF only.
+
 ## Checklist work is one item at a time
 
 When implementing work from a `CHECKLIST.md` or `CHECKLIST-<feature>.md`:
@@ -1993,6 +2012,8 @@ a standing rule here.
   even when there are zero findings.
 - `.scratch/` is git-ignored, so these reports are never committed; create the
   directory if it does not exist.
+
+The `tpu_*` block below is suspended in this repository. See "tpu cannot be used in this repository yet" at the top of this file.
 
 <!-- tpu-mcp:setup:begin -->
 <!-- tpu-mcp:setup:version=6.0.0 -->
