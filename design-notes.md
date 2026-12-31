@@ -582,3 +582,15 @@ On Windows the probe and the launch start the primary thread suspended. The thre
 A handler claim ends as stopped. A process exit code, including Windows exit 1, stays an exit. An exit with no code and no handler claim is not a stop.
 
 Spec, config, and scratch paths that contain a parent component are refused before any output path is derived. The check is lexical. It does not resolve symlinks.
+
+## Stop slot races
+
+The Windows console handler claims the stop while the slot lock still covers the cloned job. `TerminateJobObject` runs after that lock is released, on the clone, whether or not the claim won. A later reservation cannot begin until the lock is released, so the claim cannot land on it.
+
+A Unix reservation writes its saved dispositions into a new slot and publishes that slot once. It never writes a published slot. The handler holds the slot it loaded until it has copied the saved action, then releases the hold before calling a chained handler. Release waits for that hold, then restores only if the process-wide slot is still free. A newer reservation is left installed.
+
+A saved default disposition is installed and raised, and is not replaced before the handler returns. The signal stays blocked, so it runs once on return. A saved ignore disposition is installed and is not raised. The stop handler is `SA_SIGINFO` and forwards the original info and context when the saved action has that flag.
+
+The Java probe publishes the child's group from the parent after assignment succeeds. The child's exchange updates only the child's copy of the slot.
+
+A TLC log is created with `create_new` and its state directory with `create_dir`, after toolchain resolve. The token carries the clock, a process counter, and the process id. An existing path is a retry, not a truncation. A parent component is still refused before resolve, and that check does not create the scratch directory.

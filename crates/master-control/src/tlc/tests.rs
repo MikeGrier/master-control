@@ -85,3 +85,24 @@ fn refuse(args: &[&str]) -> CommandOutcome {
     };
     tlc::run_command(&request, std::io::sink(), std::io::sink())
 }
+
+#[test]
+fn a_second_reservation_does_not_replace_the_first_log() {
+    let root = std::env::temp_dir().join(format!(
+        "mc-scratch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&root).expect("root");
+    let relative = std::path::Path::new("spec").join("Witness.cfg");
+    let (first_log, first_state) = super::allocate_scratch(&root, &relative).expect("first");
+    std::fs::write(&first_log, b"kept").expect("write");
+    let (second_log, second_state) = super::allocate_scratch(&root, &relative).expect("second");
+    assert_ne!(first_log, second_log);
+    assert_ne!(first_state, second_state);
+    assert_eq!(std::fs::read(&first_log).expect("read"), b"kept");
+    let _ = std::fs::remove_dir_all(&root);
+}

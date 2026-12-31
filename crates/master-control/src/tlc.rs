@@ -19,6 +19,7 @@ pub const PIN_TEXT: &str = include_str!("../tlc-toolchain.json");
 pub const COULD_NOT_RUN_EXIT: i32 = 1;
 
 const DEFAULT_HEAP_GIB: u32 = 1;
+const SCRATCH_RESERVE_ATTEMPTS: u32 = 8;
 const VERB: &str = "tlc";
 const ACTION: &str = "run";
 const SPEC_FLAG: &str = "--spec";
@@ -120,21 +121,19 @@ fn prepare(request: &CommandRequest<'_>, parsed: &Parsed) -> Result<Prepared, Co
         .to_path_buf();
     let root = repository_root(&spec)
         .ok_or_else(|| could_not_run("spec is not in a repository", None, None))?;
-    let (log, metadir) = scratch_paths(&root, &config)?;
+    let relative = scratch_relative(&root, &config)?;
     let width = parsed.workers.unwrap_or_else(default_workers);
     let heap = parsed.heap_gib.unwrap_or(DEFAULT_HEAP_GIB);
     let slot = Slot::new(width, HeapGib::new(heap).map_err(launch_usage)?).map_err(launch_usage)?;
-    let run = ForegroundRun::new(slot, &metadir).map_err(launch_usage)?;
     let java = java_path(parsed, request.java_home)?;
     let pin = toolchain::parse_pin(request.pin_text).map_err(resolve_usage)?;
     let resolved = toolchain::resolve_with_overlay(&pin, &java, request.cache_root, request.env)
         .map_err(resolve_usage)?;
-    std::fs::create_dir_all(&metadir).map_err(|_| {
-        could_not_run(
-            "state directory could not be created",
-            Some(log.clone()),
-            Some(metadir.clone()),
-        )
+    let (log, metadir) = allocate_scratch(&root, relative)?;
+    let run = ForegroundRun::new(slot, &metadir).map_err(|error| {
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_dir(&metadir);
+        launch_usage(error)
     })?;
     let tlc_args = tlc_args(&spec, &config, &working_dir)?;
     Ok(Prepared {
@@ -234,44 +233,96 @@ fn default_workers() -> u32 {
         .max(1)
 }
 
-/// Log and state paths for one run.
+/// Config path relative to the repository, checked before a toolchain resolve.
 ///
-/// The identity is the config path relative to the repository, not the
-/// config's file stem. `spec/check.cfg` and `alternate/check.cfg` do not
-/// share a log. The run token is unique in this process, so two runs of the
-/// same config do not share a file either. The log name keeps the config's
-/// full file name and appends `.out`.
-fn scratch_paths(root: &Path, config: &Path) -> Result<(PathBuf, PathBuf), CommandOutcome> {
+/// The identity is that relative path, not the config's file stem.
+/// `spec/check.cfg` and `alternate/check.cfg` do not share a log.
+fn scratch_relative<'a>(root: &Path, config: &'a Path) -> Result<&'a Path, CommandOutcome> {
     let relative = config.strip_prefix(root).map_err(|_| {
         CommandOutcome::usage("config is not in the repository that holds the spec")
     })?;
     if has_parent_component(relative) {
         return Err(unresolved_parent(config));
     }
+    relative
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| CommandOutcome::usage("config has no name"))?;
+    Ok(relative)
+}
+
+/// Create a log and a state directory that no other run already owns.
+///
+/// The token carries the clock, a process counter, and the process id. A
+/// reused process id does not recreate the first path. `create_new` refuses
+/// an existing log; `create_dir` refuses an existing state directory. A
+/// collision retries. Any other IO error does not.
+fn allocate_scratch(root: &Path, relative: &Path) -> Result<(PathBuf, PathBuf), CommandOutcome> {
     let file_name = relative
         .file_name()
         .filter(|name| !name.is_empty())
         .ok_or_else(|| CommandOutcome::usage("config has no name"))?;
     let parent = relative.parent().unwrap_or(Path::new(""));
-    let token = run_token();
-    let mut log_name = OsString::from(file_name);
-    log_name.push(".");
-    log_name.push(&token);
-    log_name.push(".out");
-    let mut state_name = OsString::from(file_name);
-    state_name.push(".");
-    state_name.push(&token);
     let base = root.join(".scratch").join("tlc");
-    Ok((
-        base.join(parent).join(log_name),
-        base.join("states").join(parent).join(state_name),
-    ))
+    let log_dir = base.join(parent);
+    let state_parent = base.join("states").join(parent);
+    std::fs::create_dir_all(&log_dir)
+        .map_err(|_| could_not_run("state directory could not be created", None, None))?;
+    std::fs::create_dir_all(&state_parent)
+        .map_err(|_| could_not_run("state directory could not be created", None, None))?;
+    for _ in 0..SCRATCH_RESERVE_ATTEMPTS {
+        let token = run_token();
+        let mut log_name = OsString::from(file_name);
+        log_name.push(".");
+        log_name.push(&token);
+        log_name.push(".out");
+        let mut state_name = OsString::from(file_name);
+        state_name.push(".");
+        state_name.push(&token);
+        let log = log_dir.join(&log_name);
+        let metadir = state_parent.join(&state_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&log)
+        {
+            Ok(file) => drop(file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(could_not_run(
+                    "log could not be created",
+                    Some(log),
+                    Some(metadir),
+                ));
+            }
+        }
+        match std::fs::create_dir(&metadir) {
+            Ok(()) => return Ok((log, metadir)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&log);
+                continue;
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&log);
+                return Err(could_not_run(
+                    "state directory could not be created",
+                    Some(log),
+                    Some(metadir),
+                ));
+            }
+        }
+    }
+    Err(could_not_run("run path could not be reserved", None, None))
 }
 
 fn run_token() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("{}.{n}", std::process::id())
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}.{n:x}.{}", std::process::id())
 }
 
 fn repository_root(spec: &Path) -> Option<PathBuf> {

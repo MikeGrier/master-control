@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use master_control::outcome::{self, Outcome, RunEnd};
 use master_control::tlc::{self, COULD_NOT_RUN_EXIT, CommandRequest};
@@ -80,6 +81,17 @@ fn command_args(fixture: &Fixture, extra: &[&str]) -> Vec<OsString> {
     args
 }
 
+/// One foreground run per process. Cargo runs this binary's tests in that process.
+fn one_foreground() -> MutexGuard<'static, ()> {
+    static SLOT: Mutex<()> = Mutex::new(());
+    SLOT.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn invoke(request: &CommandRequest<'_>) -> tlc::CommandOutcome {
+    let _slot = one_foreground();
+    tlc::run_command(request, std::io::sink(), std::io::sink())
+}
+
 fn run_with(
     fixture: &Fixture,
     args: &[OsString],
@@ -97,7 +109,7 @@ fn run_with(
         args,
         env: &env,
     };
-    tlc::run_command(&request, std::io::sink(), std::io::sink())
+    invoke(&request)
 }
 
 fn run(fixture: &Fixture, extra: &[&str], exit: i32) -> tlc::CommandOutcome {
@@ -293,7 +305,7 @@ fn a_build_mismatch_does_not_start_and_does_not_exit_zero() {
         args: &args,
         env: &env,
     };
-    let outcome = tlc::run_command(&request, std::io::sink(), std::io::sink());
+    let outcome = invoke(&request);
     assert_eq!(outcome.exit_code, outcome::exits::USAGE);
     assert!(outcome.end.is_none());
     assert!(outcome.log.is_none());
@@ -317,7 +329,7 @@ fn a_missing_jar_is_a_toolchain_refusal() {
         args: &args,
         env: &env,
     };
-    let outcome = tlc::run_command(&request, std::io::sink(), std::io::sink());
+    let outcome = invoke(&request);
     assert_eq!(outcome.exit_code, outcome::exits::USAGE);
     assert_eq!(outcome.outcome, Outcome::Usage);
     assert!(outcome.end.is_none());
@@ -401,7 +413,7 @@ fn a_spec_outside_a_repository_does_not_exit_zero() {
         args: &args,
         env: &[],
     };
-    let outcome = tlc::run_command(&request, std::io::sink(), std::io::sink());
+    let outcome = invoke(&request);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(outcome.end, Some(RunEnd::CouldNotRun));
     assert_eq!(outcome.exit_code, COULD_NOT_RUN_EXIT);

@@ -299,21 +299,20 @@ unsafe extern "system" fn console_stop(ctrl: u32) -> i32 {
     if ctrl != CTRL_C_EVENT && ctrl != CTRL_BREAK_EVENT {
         return 0;
     }
+    // Claim while this lock still names the cloned job. A later reservation
+    // cannot begin until the lock is released, so the claim cannot land on
+    // that reservation. TerminateJobObject runs after the lock is released,
+    // on the clone.
     let job = {
         let armed = lock();
-        armed.job.clone()
+        let Some(job) = armed.job.clone() else {
+            return 0;
+        };
+        let _claimed = super::stop_phase::claim_stop();
+        job
     };
-    match job {
-        Some(job) => {
-            // The clone keeps the kernel handle alive for this call. The
-            // slot lock is not held across it. A claim that loses to the
-            // waiter leaves that exit in place; the tree is still terminated.
-            let _ = super::stop_phase::claim_stop();
-            unsafe { TerminateJobObject(job.as_raw_handle(), TREE_KILLED) };
-            1
-        }
-        None => 0,
-    }
+    unsafe { TerminateJobObject(job.as_raw_handle(), TREE_KILLED) };
+    1
 }
 
 /// `ResumeThread` returns this when the thread was not resumed.

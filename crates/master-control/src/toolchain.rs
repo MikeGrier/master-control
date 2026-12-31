@@ -258,6 +258,13 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
         let _ = child.wait();
         return Err(ResolveError::Probe);
     }
+    // The child's pre_exec exchange updates the child's copy of the slot,
+    // not this process. Publish only after add succeeds, and hold the guard
+    // through the wait.
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        stop.publish_group(pgid);
+    }
     #[cfg(windows)]
     if !crate::containment::resume_primary_thread(child.id()) {
         let _ = child.kill();
