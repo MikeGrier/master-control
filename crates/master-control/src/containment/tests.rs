@@ -235,9 +235,14 @@ fn spawn_sleeper() -> std::process::Child {
     }
     #[cfg(unix)]
     {
-        std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("sleep")
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        // The child is in its own group before exec. A parent setpgid after
+        // that exec fails; getpgid still reports this group.
+        unsafe {
+            command.pre_exec(|| super::enter_own_process_group());
+        }
+        command.spawn().expect("sleep")
     }
 }

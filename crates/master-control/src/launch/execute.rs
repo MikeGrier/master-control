@@ -133,12 +133,15 @@ fn spawn_in(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .envs(env.iter().map(|(key, value)| (key, value)));
-    // The child enters its own group before exec, so a grandchild cannot be
-    // created in this process's group. The parent add below records that group.
+    // SAFETY: this closure runs in the child after fork and before exec, and
+    // no other thread is running there. That is the contract of both
+    // `pre_exec` and `enter_own_process_group`. The child is in its own group
+    // before it can create a grandchild in this process's group. The parent
+    // add below records that group.
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
-        command.pre_exec(|| unsafe { crate::containment::enter_own_process_group() });
+        command.pre_exec(|| crate::containment::enter_own_process_group());
     }
     // Suspended until add returns. The process cannot create a child before
     // it is in the job.
