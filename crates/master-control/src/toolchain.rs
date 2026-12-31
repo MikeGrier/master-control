@@ -260,7 +260,8 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
     }
     // The child's pre_exec exchange updates the child's copy of the slot,
     // not this process. Publish only after add succeeds, and hold the guard
-    // through the wait.
+    // through the wait. A stop claimed while the group was unnamed is applied
+    // by that publish.
     #[cfg(unix)]
     if let Ok(pgid) = i32::try_from(child.id()) {
         stop.publish_group(pgid);

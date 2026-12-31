@@ -573,6 +573,8 @@ A handler with no armed job returns not-handled.
 
 ## One foreground stop
 
+> **SUPERSEDED in part, 2026-12-31, by `Stop exclusion`.** While a group is reserved and not yet published, the handler claims the stop and does not chain the saved disposition. Read `Stop exclusion` before acting on the Unix chaining sentence below.
+
 A foreground launch and the Java version probe reserve the process-wide stop slot before the child is created. A second reservation is refused. The slot is not taken after the child is already running.
 
 On Unix the reservation installs SIGINT and SIGTERM handlers and saves the previous dispositions. Release restores those dispositions. While no group is published, the handler claims a stop and chains the saved disposition. A published group is signalled and the stop is claimed.
@@ -585,6 +587,8 @@ Spec, config, and scratch paths that contain a parent component are refused befo
 
 ## Stop slot races
 
+> **SUPERSEDED in part, 2026-12-31, by `Stop exclusion`.** The handler does not read or chain a saved disposition. Install and restore run under the install lock, so there is no freed pointer and no drain state. Read `Stop exclusion` before acting on the Unix release sentence below.
+
 The Windows console handler claims the stop while the slot lock still covers the cloned job. `TerminateJobObject` runs after that lock is released, on the clone, whether or not the claim won. A later reservation cannot begin until the lock is released, so the claim cannot land on it.
 
 A Unix reservation writes its saved dispositions into a new slot and publishes that slot once. It never writes a published slot. The handler holds the slot it loaded until it has copied the saved action, then releases the hold before calling a chained handler. Release waits for that hold, then restores only if the process-wide slot is still free. A newer reservation is left installed.
@@ -594,3 +598,13 @@ A saved default disposition is installed and raised, and is not replaced before 
 The Java probe publishes the child's group from the parent after assignment succeeds. The child's exchange updates only the child's copy of the slot.
 
 A TLC log is created with `create_new` and its state directory with `create_dir`, after toolchain resolve. The token carries the clock, a process counter, and the process id. An existing path is a retry, not a truncation. A parent component is still refused before resolve, and that check does not create the scratch directory.
+
+## Stop exclusion
+
+The handler does not read saved dispositions and does not chain them. Install and restore run under one lock. A new reservation cannot begin until that restore has finished, because it needs the same lock and the process-wide record is not free until then.
+
+Saved dispositions are an `Option` owned by that lock. The handler never names them. There is no pointer for it to check.
+
+A stop while the group is reserved and not yet published is claimed and is not chained. Chaining the saved default would kill this process while the child is still alive. Publish stores the group id, then kills that group if the stop was claimed. The handler's claim is before it reloads the record, and the store is before publish checks the claim, so one of the two sides observes the other. The parent publishes after assignment. The child's exchange updates only the child's copy.
+
+Release stores free before it restores, still holding the lock. A handler that has not yet loaded the id does not kill. A handler kills only a positive group id that is still the armed id.

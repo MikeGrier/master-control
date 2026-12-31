@@ -176,23 +176,31 @@ fn a_reservation_installs_our_handler_and_drop_restores_the_previous_one() {
     let before_term = current_action(libc::SIGTERM);
     let held = super::process_group::reserve_stop().expect("reserve");
     let installed = current_action(libc::SIGINT);
-    assert_ne!(
-        installed.sa_sigaction as usize,
-        before_int.sa_sigaction as usize
-    );
+    assert_ne!(installed.sa_sigaction, before_int.sa_sigaction);
     assert!(super::process_group::reserve_stop().is_none());
     drop(held);
     let after_int = current_action(libc::SIGINT);
     let after_term = current_action(libc::SIGTERM);
-    assert_eq!(
-        after_int.sa_sigaction as usize,
-        before_int.sa_sigaction as usize
-    );
+    assert_eq!(after_int.sa_sigaction, before_int.sa_sigaction);
     assert_eq!(after_int.sa_flags, before_int.sa_flags);
-    assert_eq!(
-        after_term.sa_sigaction as usize,
-        before_term.sa_sigaction as usize
-    );
+    assert_eq!(after_term.sa_sigaction, before_term.sa_sigaction);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_while_reserved_keeps_our_handler_and_claims_the_stop() {
+    let _slot = super::stop_slot_test_lock();
+    let before = current_action(libc::SIGINT);
+    let held = super::process_group::reserve_stop().expect("reserve");
+    let installed = current_action(libc::SIGINT);
+    super::process_group::stop_handler(libc::SIGINT);
+    let during = current_action(libc::SIGINT);
+    assert_eq!(during.sa_sigaction, installed.sa_sigaction);
+    assert!(super::stop_phase::stop_requested());
+    drop(held);
+    let after = current_action(libc::SIGINT);
+    assert_eq!(after.sa_sigaction, before.sa_sigaction);
+    assert!(!super::stop_phase::stop_requested());
 }
 
 #[cfg(unix)]

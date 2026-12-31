@@ -1,7 +1,7 @@
 // Copyright (c) Michael Grier.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::{ContainmentError, Enforcement, Policy, process_group_enforcement};
 
@@ -90,84 +90,36 @@ pub unsafe fn enter_own_process_group() -> std::io::Result<()> {
     if unsafe { libc::setpgid(0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // After fork this is the child's copy of the slot. Publishing here lets
+    // After fork this is the child's copy of the record. Publishing here lets
     // the child's handler name the group if a signal arrives before exec.
     // It does not update the parent. The parent publishes after add. The
-    // exchange fails unless this process reserved the slot, so a child that
+    // exchange fails unless this process reserved the record, so a child that
     // was not reserved does not replace another run.
     let pid = unsafe { libc::getpid() };
     let _ = ARMED_PGID.compare_exchange(RESERVED, pid, Ordering::AcqRel, Ordering::Acquire);
     Ok(())
 }
 
-/// Free slot. A positive value is a published group id.
+/// Free record. A positive value is a published group id.
 const FREE: i32 = 0;
-/// Reserved before spawn. Not a group id, so the handler does not signal it.
+/// Reserved before the group is published. Not a group id.
 const RESERVED: i32 = -1;
 
 /// One armed foreground run per process. A second run does not replace the
 /// recorded group: the handler would otherwise kill the wrong tree.
 static ARMED_PGID: AtomicI32 = AtomicI32::new(FREE);
-/// Orders install and restore. The handler does not take this lock.
-static INSTALL: Mutex<()> = Mutex::new(());
 
-/// Dispositions one reservation replaced. Written before the pointer is
-/// published and never written again. A handler that loaded the pointer keeps
-/// a valid slot after a newer reservation publishes a different one.
-struct SavedSlot {
+/// Dispositions the reservation replaced. The handler does not read them.
+struct Saved {
     interrupt: libc::sigaction,
     terminate: libc::sigaction,
-    in_flight: AtomicUsize,
 }
 
-// A published slot is shared with the handler. Publication is the Release
-// store of `CURRENT` after the actions are written.
-unsafe impl Sync for SavedSlot {}
+/// Serializes install and restore. The handler does not take this lock.
+static INSTALL: Mutex<Option<Saved>> = Mutex::new(None);
 
-static CURRENT: AtomicPtr<SavedSlot> = AtomicPtr::new(std::ptr::null_mut());
-
-struct SlotHold(*mut SavedSlot);
-
-impl Drop for SlotHold {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-impl SlotHold {
-    fn release(&mut self) {
-        if self.0.is_null() {
-            return;
-        }
-        unsafe {
-            (*self.0).in_flight.fetch_sub(1, Ordering::Release);
-        }
-        self.0 = std::ptr::null_mut();
-    }
-}
-
-fn hold_current() -> SlotHold {
-    let slot = CURRENT.load(Ordering::Acquire);
-    if slot.is_null() {
-        return SlotHold(std::ptr::null_mut());
-    }
-    unsafe {
-        (*slot).in_flight.fetch_add(1, Ordering::AcqRel);
-    }
-    SlotHold(slot)
-}
-
-fn wait_idle(slot: *mut SavedSlot) {
-    if slot.is_null() {
-        return;
-    }
-    while unsafe { (*slot).in_flight.load(Ordering::Acquire) } != 0 {
-        std::hint::spin_loop();
-    }
-}
-
-/// Reservation of the process-wide stop slot. Drop restores the previous
-/// dispositions and clears the slot.
+/// Reservation of the process-wide stop record. Drop restores the previous
+/// dispositions and clears the record.
 pub struct StopReservation;
 
 impl Drop for StopReservation {
@@ -176,57 +128,64 @@ impl Drop for StopReservation {
     }
 }
 
-/// Reserve the stop slot and install the handler before a child exists.
+/// Reserve the stop record and install the handler before a child exists.
 ///
 /// A second reservation fails. The caller does not spawn in that case.
 pub fn reserve_stop() -> Option<StopReservation> {
-    let _install = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
+    let mut saved = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
     if ARMED_PGID
         .compare_exchange(FREE, RESERVED, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return None;
     }
+    // The phase is waiting before the handler is installed, so a stop that
+    // arrives on the new disposition can be claimed.
     super::stop_phase::begin();
-    let slot = Box::leak(Box::new(SavedSlot {
-        interrupt: unsafe { std::mem::zeroed() },
-        terminate: unsafe { std::mem::zeroed() },
-        in_flight: AtomicUsize::new(0),
-    }));
-    if !install_stop_handler(slot) {
+    let Some(previous) = install_stop_handler() else {
         ARMED_PGID.store(FREE, Ordering::Release);
         super::stop_phase::reset();
-        drop(unsafe { Box::from_raw(slot) });
         return None;
-    }
-    CURRENT.store(slot, Ordering::Release);
+    };
+    *saved = Some(previous);
     Some(StopReservation)
 }
 
 /// Publish `pgid` when this process still holds the reservation.
+///
+/// A stop claimed while the group was unnamed is applied here. The store
+/// happens before that check, and the handler's claim happens before it
+/// reloads the record, so one of the two sides observes the other.
 pub fn publish_stop(pgid: i32) {
     if pgid <= 0 {
         return;
     }
-    let _ = ARMED_PGID.compare_exchange(RESERVED, pgid, Ordering::AcqRel, Ordering::Acquire);
+    if ARMED_PGID
+        .compare_exchange(RESERVED, pgid, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if super::stop_phase::stop_requested() {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
 }
 
 fn release_stop() {
-    let slot = {
-        let _install = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
-        let slot = CURRENT.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        ARMED_PGID.store(FREE, Ordering::Release);
-        slot
-    };
-    // A handler that already loaded this slot still reads it. Wait until that
-    // read has released the slot, then restore only if no newer reservation
-    // owns the process-wide slot.
-    wait_idle(slot);
-    let _install = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
-    if ARMED_PGID.load(Ordering::Acquire) == FREE {
-        restore_stop_handler(slot);
-        super::stop_phase::reset();
+    let mut saved = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
+    let armed = ARMED_PGID.load(Ordering::Acquire);
+    if armed != RESERVED && armed <= 0 {
+        return;
     }
+    // Free before restore. A handler that has not loaded the id yet does not
+    // kill, and a new reservation cannot take the lock until restore returns.
+    ARMED_PGID.store(FREE, Ordering::Release);
+    if let Some(previous) = saved.take() {
+        restore_stop_handler(&previous);
+    }
+    super::stop_phase::reset();
 }
 
 /// Reap direct children in `pgid` that the waited child did not reap.
@@ -242,99 +201,65 @@ pub fn reap(pgid: i32) {
     }
 }
 
-fn install_stop_handler(slot: *mut SavedSlot) -> bool {
+fn install_stop_handler() -> Option<Saved> {
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = stop_handler as *const () as libc::sighandler_t;
-        action.sa_flags = libc::SA_SIGINFO;
         if libc::sigemptyset(&mut action.sa_mask) != 0 {
-            return false;
+            return None;
         }
-        // Both stops stay blocked for the handler and for a handler it calls.
-        // A default disposition then stays queued until this handler returns,
-        // so it is not delivered again into this function.
+        // Both stops stay blocked while this handler runs, so a second stop
+        // is not delivered into it.
         if libc::sigaddset(&mut action.sa_mask, libc::SIGINT) != 0
             || libc::sigaddset(&mut action.sa_mask, libc::SIGTERM) != 0
         {
-            return false;
+            return None;
         }
-        if libc::sigaction(libc::SIGINT, &action, &mut (*slot).interrupt) != 0 {
-            return false;
+        let mut interrupt: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGINT, &action, &mut interrupt) != 0 {
+            return None;
         }
-        if libc::sigaction(libc::SIGTERM, &action, &mut (*slot).terminate) != 0 {
-            libc::sigaction(libc::SIGINT, &(*slot).interrupt, std::ptr::null_mut());
-            return false;
+        let mut terminate: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGTERM, &action, &mut terminate) != 0 {
+            let mut discarded: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, &interrupt, &mut discarded);
+            return None;
         }
-        true
+        Some(Saved {
+            interrupt,
+            terminate,
+        })
     }
 }
 
-fn restore_stop_handler(slot: *mut SavedSlot) {
-    if slot.is_null() {
-        return;
-    }
+fn restore_stop_handler(saved: &Saved) {
     unsafe {
-        libc::sigaction(libc::SIGINT, &(*slot).interrupt, std::ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &(*slot).terminate, std::ptr::null_mut());
+        let mut discarded: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGINT, &saved.interrupt, &mut discarded);
+        libc::sigaction(libc::SIGTERM, &saved.terminate, &mut discarded);
     }
 }
 
-extern "C" fn stop_handler(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    let mut slot = hold_current();
+pub(super) extern "C" fn stop_handler(_signal: i32) {
     let pgid = ARMED_PGID.load(Ordering::Acquire);
     if pgid > 0 {
         let _ = super::stop_phase::claim_stop();
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
+        kill_if_still(pgid);
         return;
     }
-    // No published group. Claim the reservation so the waiter does not start
-    // a child, and deliver the signal to the disposition we replaced.
-    let _ = super::stop_phase::claim_stop();
-    chain(signal, info, context, &mut slot);
+    // The group is not published yet. Claim the stop and do not chain: the
+    // saved disposition may be the default, and chaining it would kill this
+    // process while the child is still alive. Publish applies the claim.
+    if pgid == RESERVED {
+        let _ = super::stop_phase::claim_stop();
+        kill_if_still(ARMED_PGID.load(Ordering::Acquire));
+    }
 }
 
-fn chain(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void, slot: &mut SlotHold) {
-    let saved = unsafe {
-        if slot.0.is_null() {
-            return;
-        }
-        if signal == libc::SIGTERM {
-            (*slot.0).terminate
-        } else {
-            (*slot.0).interrupt
-        }
-    };
-    // Release before the chained handler. It may drop the reservation, and
-    // that drop waits for this count.
-    slot.release();
-    let handler = saved.sa_sigaction as usize;
-    let default = libc::SIG_DFL as usize;
-    let ignore = libc::SIG_IGN as usize;
-    if handler == 0 || handler == default {
-        // Leave the default installed. The signal is blocked by this
-        // handler's mask, so raise queues it and it runs once on return.
+fn kill_if_still(pgid: i32) {
+    if pgid > 0 && ARMED_PGID.load(Ordering::Acquire) == pgid {
         unsafe {
-            libc::sigaction(signal, &saved, std::ptr::null_mut());
-            libc::raise(signal);
-        }
-        return;
-    }
-    if handler == ignore {
-        unsafe {
-            libc::sigaction(signal, &saved, std::ptr::null_mut());
-        }
-        return;
-    }
-    unsafe {
-        if saved.sa_flags & libc::SA_SIGINFO != 0 {
-            let function: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) =
-                std::mem::transmute(handler);
-            function(signal, info, context);
-        } else {
-            let function: extern "C" fn(i32) = std::mem::transmute(handler);
-            function(signal);
+            libc::kill(-pgid, libc::SIGKILL);
         }
     }
 }

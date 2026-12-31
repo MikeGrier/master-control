@@ -118,6 +118,8 @@ where
             };
         }
     };
+    // Publish names the group. A stop claimed while it was unnamed is applied
+    // by that publish, before this process waits.
     #[cfg(unix)]
     if let Ok(pgid) = i32::try_from(child.id()) {
         stop.publish_group(pgid);
