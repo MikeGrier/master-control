@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use super::execute::{Request, StartError, execute};
+use super::execute::{ProcessEnd, Request, StartError, execute, process_end};
 use super::{ArgumentList, ForegroundRun, HeapGib, LaunchError, Slot, command_line, flags};
 
 fn run(width: u32, heap: u32, metadir: &str) -> ArgumentList {
@@ -265,5 +265,16 @@ fn a_missing_program_is_not_exit_zero() {
     let error = execute(&request, std::io::sink(), std::io::sink());
     let _ = std::fs::remove_file(&log);
     assert!(error.is_err());
-    assert_ne!(error, Ok(0));
+    assert_ne!(error, Ok(ProcessEnd::Exited(0)));
+}
+
+#[test]
+fn a_claimed_stop_is_not_an_exit_and_a_code_is() {
+    assert_eq!(process_end(true, Some(1)), Ok(ProcessEnd::Stopped));
+    assert_eq!(process_end(true, Some(0)), Ok(ProcessEnd::Stopped));
+    assert_eq!(process_end(true, None), Ok(ProcessEnd::Stopped));
+    assert_eq!(process_end(false, Some(0)), Ok(ProcessEnd::Exited(0)));
+    assert_eq!(process_end(false, Some(1)), Ok(ProcessEnd::Exited(1)));
+    assert_eq!(process_end(false, Some(12)), Ok(ProcessEnd::Exited(12)));
+    assert_eq!(process_end(false, None), Err(StartError::NoExit));
 }

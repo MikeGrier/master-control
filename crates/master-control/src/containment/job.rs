@@ -274,6 +274,7 @@ pub fn arm_stop(job: &Job) -> Option<StopToken> {
         }
         armed.handler_installed = true;
     }
+    super::stop_phase::begin();
     let share = job.handle.clone();
     armed.job = Some(share.clone());
     Some(StopToken(share))
@@ -290,6 +291,7 @@ pub fn disarm_stop(token: &StopToken) {
         .is_some_and(|job| job.same_handle(&token.0));
     if matches {
         armed.job = None;
+        super::stop_phase::reset();
     }
 }
 
@@ -304,10 +306,72 @@ unsafe extern "system" fn console_stop(ctrl: u32) -> i32 {
     match job {
         Some(job) => {
             // The clone keeps the kernel handle alive for this call. The
-            // slot lock is not held across it.
+            // slot lock is not held across it. A claim that loses to the
+            // waiter leaves that exit in place; the tree is still terminated.
+            let _ = super::stop_phase::claim_stop();
             unsafe { TerminateJobObject(job.as_raw_handle(), TREE_KILLED) };
             1
         }
         None => 0,
     }
+}
+
+/// `ResumeThread` returns this when the thread was not resumed.
+const RESUME_FAILED: u32 = u32::MAX;
+
+/// Resume the only thread a `CREATE_SUSPENDED` process has.
+///
+/// `Command` does not return that thread handle. The snapshot is the process's
+/// thread list; the process has not executed, so it has one thread.
+pub(crate) fn resume_primary_thread(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    let Some(thread_id) = primary_thread_id(pid) else {
+        return false;
+    };
+    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, thread_id) };
+    if thread.is_null() || thread == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    // CREATE_SUSPENDED starts the count at one. Resume until the count just
+    // observed was one, so a higher count does not leave the process stopped.
+    let mut previous = unsafe { ResumeThread(thread) };
+    while previous != RESUME_FAILED && previous > 1 {
+        previous = unsafe { ResumeThread(thread) };
+    }
+    unsafe { CloseHandle(thread) };
+    previous != RESUME_FAILED
+}
+
+fn primary_thread_id(pid: u32) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+
+    // A just-created thread can be absent from the first snapshot.
+    for _ in 0..50 {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut found = None;
+        let mut more = unsafe { Thread32First(snapshot, &mut entry) };
+        while more != FALSE {
+            if entry.th32OwnerProcessID == pid {
+                found = Some(entry.th32ThreadID);
+                break;
+            }
+            more = unsafe { Thread32Next(snapshot, &mut entry) };
+        }
+        unsafe { CloseHandle(snapshot) };
+        if found.is_some() {
+            return found;
+        }
+        std::thread::yield_now();
+    }
+    None
 }

@@ -200,28 +200,20 @@ impl Containment {
         }
     }
 
-    /// Arm the process-wide stop handler for this tree.
+    /// Reserve the process-wide stop handler for this tree.
     ///
-    /// One run can be armed. A second call while another run is armed does
-    /// not replace it and returns [`None`]. Drop of the returned guard clears
-    /// only this run's record. Drop of the containment still kills this tree.
-    pub fn arm_foreground_stop(&self) -> Option<ForegroundStop> {
+    /// One run can be reserved. A second call while another run is reserved
+    /// does not replace it and returns [`None`]. The caller does not spawn
+    /// in that case. Drop of the returned guard clears only this run's
+    /// record. Drop of the containment still kills this tree.
+    pub fn reserve_foreground_stop(&self) -> Option<ForegroundStop> {
         match &self.inner {
             #[cfg(windows)]
-            Inner::Job(job) => job::arm_stop(job).map(|token| ForegroundStop {
-                #[cfg(windows)]
-                token,
-            }),
+            Inner::Job(job) => job::arm_stop(job).map(|token| ForegroundStop { token }),
             #[cfg(unix)]
-            Inner::Group(group) => {
-                group
-                    .pgid()
-                    .and_then(process_group::arm_stop)
-                    .map(|pgid| ForegroundStop {
-                        #[cfg(unix)]
-                        pgid,
-                    })
-            }
+            Inner::Group(_) => process_group::reserve_stop().map(|reservation| ForegroundStop {
+                _reservation: reservation,
+            }),
         }
     }
 
@@ -254,27 +246,62 @@ impl Containment {
     }
 }
 
-/// The process-wide stop record for one armed run.
+/// The process-wide stop record for one reserved run.
 ///
-/// Drop clears that record only. It does not kill the tree.
+/// Drop clears that record only. It does not kill the tree. On Unix it also
+/// restores the dispositions the reservation replaced.
 pub struct ForegroundStop {
     #[cfg(windows)]
     token: job::StopToken,
     #[cfg(unix)]
-    pgid: i32,
+    _reservation: process_group::StopReservation,
+}
+
+impl ForegroundStop {
+    /// Publish the group id when this reservation is still the slot's.
+    #[cfg(unix)]
+    pub fn publish_group(&self, pgid: i32) {
+        let _ = self;
+        process_group::publish_stop(pgid);
+    }
+
+    /// Whether the handler claimed this reservation.
+    pub fn stop_requested(&self) -> bool {
+        let _ = self;
+        stop_phase::stop_requested()
+    }
+
+    /// Record that the waiter observed the process. `true` means the handler
+    /// claimed the stop first.
+    pub fn finish_wait(&self) -> bool {
+        let _ = self;
+        stop_phase::finish_wait().is_err()
+    }
 }
 
 impl Drop for ForegroundStop {
     fn drop(&mut self) {
         #[cfg(windows)]
         job::disarm_stop(&self.token);
-        #[cfg(unix)]
-        process_group::disarm_stop(self.pgid);
     }
 }
 
+#[cfg(windows)]
+pub(crate) use job::resume_primary_thread;
+
 #[cfg(unix)]
 pub use process_group::enter_own_process_group;
+
+/// Serializes tests that reserve the process-wide stop slot. Production
+/// starts do not take it. Two tests in one process otherwise install and
+/// restore dispositions at the same time.
+#[cfg(test)]
+pub(crate) fn stop_slot_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+mod stop_phase;
 
 #[cfg(windows)]
 mod job;

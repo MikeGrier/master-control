@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 mod execute;
 
-pub use execute::{Request, StartError, execute};
+pub use execute::{ProcessEnd, Request, StartError, execute};
 
 /// Flag spellings the launcher owns. Changing one is a breaking change for
 /// every run that records the command line.

@@ -13,14 +13,11 @@ use super::{ForegroundRun, command_line};
 
 const TEE_CHUNK: usize = 8 * 1024;
 
-/// `ResumeThread` returns this when the thread was not resumed.
-#[cfg(windows)]
-const RESUME_FAILED: u32 = u32::MAX;
-
 /// Why `java` did not produce an exit.
 ///
-/// [`Ok`][Result::Ok] from [`execute`] is TLC's exit, including a non-zero
-/// one. These variants are not that exit, and none of them is success.
+/// [`Ok`][Result::Ok] from [`execute`] is how the process ended, including a
+/// non-zero TLC exit and a console stop. These variants are not that ending,
+/// and none of them is success.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StartError {
     JavaNotAbsolute,
@@ -28,7 +25,21 @@ pub enum StartError {
     Log,
     Spawn,
     NoExit,
+    /// Another foreground run already reserved the stop slot. This start did
+    /// not spawn.
+    ForegroundBusy,
     Containment(ContainmentError),
+}
+
+/// How the waited process ended.
+///
+/// [`Stopped`][ProcessEnd::Stopped] is the stop handler's claim. It is not a
+/// process status, so a job kill's exit and a signal death are not reported
+/// as TLC's code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessEnd {
+    Exited(i32),
+    Stopped,
 }
 
 impl std::fmt::Display for StartError {
@@ -39,6 +50,7 @@ impl std::fmt::Display for StartError {
             Self::Log => write!(f, "run log could not be opened"),
             Self::Spawn => write!(f, "java could not be started"),
             Self::NoExit => write!(f, "java produced no exit"),
+            Self::ForegroundBusy => write!(f, "a foreground run is already reserved"),
             Self::Containment(error) => write!(f, "{error}"),
         }
     }
@@ -61,13 +73,17 @@ pub struct Request<'a> {
 /// Start the pinned `java` inside a new containment object and wait for it.
 ///
 /// Both streams are copied to `log` as the bytes arrive, and to `stdout` and
-/// `stderr`. The value in [`Ok`][Result::Ok] is the process exit. A non-zero
-/// exit is not rewritten. A start that produces no exit is [`Err`].
-pub fn execute<O, E>(request: &Request<'_>, stdout: O, stderr: E) -> Result<i32, StartError>
+/// `stderr`. The value in [`Ok`][Result::Ok] is how the process ended. A
+/// non-zero exit is not rewritten. A console stop is [`ProcessEnd::Stopped`],
+/// not that exit. A start that produces no exit and was not stopped is
+/// [`Err`].
+pub fn execute<O, E>(request: &Request<'_>, stdout: O, stderr: E) -> Result<ProcessEnd, StartError>
 where
     O: Write + Send,
     E: Write + Send,
 {
+    #[cfg(test)]
+    let _stop_tests = crate::containment::stop_slot_test_lock();
     if !request.java.is_absolute() {
         return Err(StartError::JavaNotAbsolute);
     }
@@ -76,15 +92,36 @@ where
     }
     let mut containment =
         Containment::create(Policy::foreground()).map_err(StartError::Containment)?;
+    // Reserved before the log and the spawn. A second run does not launch a
+    // tree the handler cannot name.
+    let stop = containment
+        .reserve_foreground_stop()
+        .ok_or(StartError::ForegroundBusy)?;
+    if stop.stop_requested() {
+        return Ok(ProcessEnd::Stopped);
+    }
     let log = open_log(request.log)?;
     let argv = command_line(request.jar, &request.run.arguments(), request.tlc_args);
-    let mut child = spawn_in(
+    let mut child = match spawn_in(
         &mut containment,
         request.java,
         &argv,
         request.working_dir,
         request.env,
-    )?;
+    ) {
+        Ok(child) => child,
+        Err(error) => {
+            return if stop.stop_requested() {
+                Ok(ProcessEnd::Stopped)
+            } else {
+                Err(error)
+            };
+        }
+    };
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        stop.publish_group(pgid);
+    }
     let child_out = child.stdout.take().ok_or(StartError::Spawn)?;
     let child_err = child.stderr.take().ok_or(StartError::Spawn)?;
     let log = Mutex::new(log);
@@ -93,22 +130,33 @@ where
     let status = thread::scope(|scope| {
         scope.spawn(|| copy_stream(child_out, &log, &stdout));
         scope.spawn(|| copy_stream(child_err, &log, &stderr));
-        // Armed before wait. The child is not in this process's foreground
-        // group, so a console stop does not reach it unless this handler
-        // kills the recorded tree. The handler does not exit this process.
-        let stop = containment.arm_foreground_stop();
+        // The child is not in this process's foreground group, so a console
+        // stop does not reach it unless the reserved handler kills the
+        // recorded tree. The handler does not exit this process.
         let waited = child.wait();
         containment.reap_tree();
+        let stopped = stop.finish_wait();
         drop(stop);
         // Kill any descendant that still holds a pipe, then let the scope
         // join the copiers. The kill is not TLC's exit: `java` has already
         // been waited.
         drop(containment);
-        waited
+        (waited, stopped)
     });
     match status {
-        Ok(status) => status.code().ok_or(StartError::NoExit),
-        Err(_) => Err(StartError::Spawn),
+        (Ok(status), stopped) => process_end(stopped, status.code()),
+        (Err(_), true) => Ok(ProcessEnd::Stopped),
+        (Err(_), false) => Err(StartError::Spawn),
+    }
+}
+
+/// Name the wait. A claimed stop wins over the status, including a missing
+/// code and a job-kill status.
+pub(super) fn process_end(stopped: bool, code: Option<i32>) -> Result<ProcessEnd, StartError> {
+    if stopped {
+        Ok(ProcessEnd::Stopped)
+    } else {
+        code.map(ProcessEnd::Exited).ok_or(StartError::NoExit)
     }
 }
 
@@ -166,73 +214,12 @@ fn spawn_in(
         return Err(StartError::Containment(error));
     }
     #[cfg(windows)]
-    if let Err(error) = resume_primary_thread(child.id()) {
+    if !crate::containment::resume_primary_thread(child.id()) {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(error);
-    }
-    Ok(child)
-}
-
-/// Resume the only thread a `CREATE_SUSPENDED` process has.
-///
-/// `Command` does not return that thread handle. The snapshot is the process's
-/// thread list; the process has not executed, so it has one thread.
-#[cfg(windows)]
-fn resume_primary_thread(pid: u32) -> Result<(), StartError> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
-
-    let thread_id = primary_thread_id(pid)?;
-    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, thread_id) };
-    if thread.is_null() || thread == INVALID_HANDLE_VALUE {
         return Err(StartError::Spawn);
     }
-    // CREATE_SUSPENDED starts the count at one. Resume until the count just
-    // observed was one, so a higher count does not leave the process stopped.
-    let mut previous = unsafe { ResumeThread(thread) };
-    while previous != RESUME_FAILED && previous > 1 {
-        previous = unsafe { ResumeThread(thread) };
-    }
-    unsafe { CloseHandle(thread) };
-    if previous == RESUME_FAILED {
-        Err(StartError::Spawn)
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-fn primary_thread_id(pid: u32) -> Result<u32, StartError> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-
-    // A just-created thread can be absent from the first snapshot.
-    for _ in 0..50 {
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(StartError::Spawn);
-        }
-        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-        let mut found = None;
-        let mut more = unsafe { Thread32First(snapshot, &mut entry) };
-        while more != FALSE {
-            if entry.th32OwnerProcessID == pid {
-                found = Some(entry.th32ThreadID);
-                break;
-            }
-            more = unsafe { Thread32Next(snapshot, &mut entry) };
-        }
-        unsafe { CloseHandle(snapshot) };
-        if let Some(thread_id) = found {
-            return Ok(thread_id);
-        }
-        std::thread::yield_now();
-    }
-    Err(StartError::Spawn)
+    Ok(child)
 }
 
 fn copy_stream(mut stream: impl Read, log: &Mutex<std::fs::File>, passthrough: &Mutex<impl Write>) {

@@ -570,3 +570,15 @@ does not close a reference the handler already holds. The handler does not
 call `DuplicateHandle`.
 
 A handler with no armed job returns not-handled.
+
+## One foreground stop
+
+A foreground launch and the Java version probe reserve the process-wide stop slot before the child is created. A second reservation is refused. The slot is not taken after the child is already running.
+
+On Unix the reservation installs SIGINT and SIGTERM handlers and saves the previous dispositions. Release restores those dispositions. While no group is published, the handler claims a stop and chains the saved disposition. A published group is signalled and the stop is claimed.
+
+On Windows the probe and the launch start the primary thread suspended. The thread is resumed only after the process is in the job. Assignment failure kills and waits; it does not leave the process running outside the job.
+
+A handler claim ends as stopped. A process exit code, including Windows exit 1, stays an exit. An exit with no code and no handler claim is not a stop.
+
+Spec, config, and scratch paths that contain a parent component are refused before any output path is derived. The check is lexical. It does not resolve symlinks.

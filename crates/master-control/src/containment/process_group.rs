@@ -1,6 +1,8 @@
 // Copyright (c) Michael Grier.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::{ContainmentError, Enforcement, Policy, process_group_enforcement};
 
@@ -86,47 +88,83 @@ impl ProcessGroup {
 /// The caller is the child between fork and exec, and no other thread is
 /// running in that child.
 pub unsafe fn enter_own_process_group() -> std::io::Result<()> {
-    if unsafe { libc::setpgid(0, 0) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    if unsafe { libc::setpgid(0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    // Publish before exec so a stop that arrives before the parent returns
+    // from spawn already names this group. The exchange fails unless this
+    // process reserved the slot, so a child that was not reserved does not
+    // replace another run.
+    let pid = unsafe { libc::getpid() };
+    let _ = ARMED_PGID.compare_exchange(RESERVED, pid, Ordering::AcqRel, Ordering::Acquire);
+    Ok(())
 }
+
+/// Free slot. A positive value is a published group id.
+const FREE: i32 = 0;
+/// Reserved before spawn. Not a group id, so the handler does not signal it.
+const RESERVED: i32 = -1;
 
 /// One armed foreground run per process. A second run does not replace the
 /// recorded group: the handler would otherwise kill the wrong tree.
-static ARMED_PGID: AtomicI32 = AtomicI32::new(0);
-static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+static ARMED_PGID: AtomicI32 = AtomicI32::new(FREE);
+/// Orders install and restore. The handler does not take this lock.
+static INSTALL: Mutex<()> = Mutex::new(());
 
-/// Record `pgid` and install the stop handler if this process has not already
-/// armed a run.
-///
-/// The child is in its own group, so the terminal's SIGINT does not reach it.
-/// The handler SIGKILLs the recorded group. It does not exit this process:
-/// the thread that waited reaps the child and joins the stream copiers.
-pub fn arm_stop(pgid: i32) -> Option<i32> {
-    if pgid <= 0 {
-        return None;
+/// Previous disposition. Written only while `INSTALL` is held and our handler
+/// is not installed. A chain reads it; the next install waits until that
+/// chain has returned, because the handler does not take `INSTALL`.
+struct SavedAction(UnsafeCell<libc::sigaction>);
+
+// See the comment on `SavedAction`.
+unsafe impl Sync for SavedAction {}
+
+static SAVED_INT: SavedAction = SavedAction(UnsafeCell::new(unsafe { std::mem::zeroed() }));
+static SAVED_TERM: SavedAction = SavedAction(UnsafeCell::new(unsafe { std::mem::zeroed() }));
+
+/// Reservation of the process-wide stop slot. Drop restores the previous
+/// dispositions and clears the slot.
+pub struct StopReservation;
+
+impl Drop for StopReservation {
+    fn drop(&mut self) {
+        release_stop();
     }
+}
+
+/// Reserve the stop slot and install the handler before a child exists.
+///
+/// A second reservation fails. The caller does not spawn in that case.
+pub fn reserve_stop() -> Option<StopReservation> {
+    let _install = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
     if ARMED_PGID
-        .compare_exchange(0, pgid, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(FREE, RESERVED, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return None;
     }
-    if HANDLER_INSTALLED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        install_stop_handler();
+    super::stop_phase::begin();
+    if !install_stop_handler() {
+        ARMED_PGID.store(FREE, Ordering::Release);
+        super::stop_phase::reset();
+        return None;
     }
-    Some(pgid)
+    Some(StopReservation)
 }
 
-/// Clear `pgid` only when it is still the recorded group. Another run's
-/// record is left in place.
-pub fn disarm_stop(pgid: i32) {
-    let _ = ARMED_PGID.compare_exchange(pgid, 0, Ordering::AcqRel, Ordering::Acquire);
+/// Publish `pgid` when this process still holds the reservation.
+pub fn publish_stop(pgid: i32) {
+    if pgid <= 0 {
+        return;
+    }
+    let _ = ARMED_PGID.compare_exchange(RESERVED, pgid, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn release_stop() {
+    let _install = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
+    ARMED_PGID.store(FREE, Ordering::Release);
+    restore_stop_handler();
+    super::stop_phase::reset();
 }
 
 /// Reap direct children in `pgid` that the waited child did not reap.
@@ -142,21 +180,76 @@ pub fn reap(pgid: i32) {
     }
 }
 
-fn install_stop_handler() {
+fn install_stop_handler() -> bool {
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = stop_handler as *const () as libc::sighandler_t;
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        if libc::sigemptyset(&mut action.sa_mask) != 0 {
+            return false;
+        }
+        if libc::sigaction(libc::SIGINT, &action, SAVED_INT.0.get()) != 0 {
+            return false;
+        }
+        if libc::sigaction(libc::SIGTERM, &action, SAVED_TERM.0.get()) != 0 {
+            libc::sigaction(libc::SIGINT, SAVED_INT.0.get(), std::ptr::null_mut());
+            return false;
+        }
+        true
     }
 }
 
-extern "C" fn stop_handler(_signal: i32) {
+fn restore_stop_handler() {
+    unsafe {
+        libc::sigaction(libc::SIGINT, SAVED_INT.0.get(), std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, SAVED_TERM.0.get(), std::ptr::null_mut());
+    }
+}
+
+extern "C" fn stop_handler(signal: i32) {
     let pgid = ARMED_PGID.load(Ordering::Acquire);
     if pgid > 0 {
+        let _ = super::stop_phase::claim_stop();
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
+        }
+        return;
+    }
+    // No published group. Claim the reservation so the waiter does not start
+    // a child, and deliver the signal to the disposition we replaced.
+    let _ = super::stop_phase::claim_stop();
+    chain(signal);
+}
+
+fn chain(signal: i32) {
+    let saved = unsafe {
+        if signal == libc::SIGTERM {
+            *SAVED_TERM.0.get()
+        } else {
+            *SAVED_INT.0.get()
+        }
+    };
+    let handler = saved.sa_sigaction as usize;
+    let default = libc::SIG_DFL as usize;
+    let ignore = libc::SIG_IGN as usize;
+    if handler == 0 || handler == default || handler == ignore {
+        unsafe {
+            libc::sigaction(signal, &saved, std::ptr::null_mut());
+            libc::raise(signal);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = stop_handler as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+        return;
+    }
+    unsafe {
+        if saved.sa_flags & libc::SA_SIGINFO != 0 {
+            let function: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) =
+                std::mem::transmute(handler);
+            function(signal, std::ptr::null_mut(), std::ptr::null_mut());
+        } else {
+            let function: extern "C" fn(i32) = std::mem::transmute(handler);
+            function(signal);
         }
     }
 }

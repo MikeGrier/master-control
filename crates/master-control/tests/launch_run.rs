@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use master_control::launch::{ForegroundRun, HeapGib, Request, Slot, execute};
+use master_control::launch::{ForegroundRun, HeapGib, ProcessEnd, Request, Slot, execute};
 use master_control::outcome::{self, RunEnd};
 
 fn witness() -> PathBuf {
@@ -33,7 +33,19 @@ fn env_pair(key: &str, value: &str) -> (OsString, OsString) {
     (OsString::from(key), OsString::from(value))
 }
 
-fn run(exit: i32, hold_ms: Option<u64>, metadir: &str, extra: &[&str]) -> (i32, String, PathBuf) {
+/// One foreground run per process. Cargo runs these tests in that process.
+fn one_foreground() -> std::sync::MutexGuard<'static, ()> {
+    static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SLOT.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn run(
+    exit: i32,
+    hold_ms: Option<u64>,
+    metadir: &str,
+    extra: &[&str],
+) -> (ProcessEnd, String, PathBuf) {
+    let _slot = one_foreground();
     let log = log_path("run");
     let stored = foreground(metadir);
     let tlc_args: Vec<OsString> = extra.iter().map(OsString::from).collect();
@@ -51,9 +63,9 @@ fn run(exit: i32, hold_ms: Option<u64>, metadir: &str, extra: &[&str]) -> (i32, 
         tlc_args: &tlc_args,
         env: &env,
     };
-    let code = execute(&request, std::io::sink(), std::io::sink()).expect("witness start");
+    let end = execute(&request, std::io::sink(), std::io::sink()).expect("witness start");
     let text = std::fs::read_to_string(&log).expect("log");
-    (code, text, log)
+    (end, text, log)
 }
 
 #[test]
@@ -61,7 +73,7 @@ fn ten_exits_come_back_unchanged() {
     let codes = [0, 1, 2, 3, 12, 13, 14, 15, 16, 255];
     for code in codes {
         let (got, text, log) = run(code, None, "states/cfg", &["spec.tla"]);
-        assert_eq!(got, code, "{text}");
+        assert_eq!(got, ProcessEnd::Exited(code), "{text}");
         assert!(text.contains("witness-err"), "{text}");
         assert!(text.contains("arg:-noGenerateSpecTE"), "{text}");
         let _ = std::fs::remove_file(log);
@@ -72,22 +84,22 @@ fn ten_exits_come_back_unchanged() {
 fn a_non_zero_exit_is_not_rewritten_into_success() {
     let (got, _, log) = run(12, None, "states/cfg", &["spec.tla"]);
     let _ = std::fs::remove_file(log);
-    assert_eq!(got, 12);
-    assert_ne!(got, 0);
-    assert!(!outcome::classify(RunEnd::Exited(got)).passed());
+    assert_eq!(got, ProcessEnd::Exited(12));
+    assert_ne!(got, ProcessEnd::Exited(0));
+    assert!(!outcome::classify(RunEnd::Exited(12)).passed());
 }
 
 #[test]
 fn jar_sits_between_the_jvm_flags_and_the_tlc_flags() {
     let jar = jar();
-    let (code, text, log) = run(
+    let (end, text, log) = run(
         0,
         None,
         "states/my config",
         &["spec.tla", "-config", "spec.cfg"],
     );
     let _ = std::fs::remove_file(log);
-    assert_eq!(code, 0);
+    assert_eq!(end, ProcessEnd::Exited(0));
     let args: Vec<&str> = text
         .lines()
         .filter_map(|line| line.strip_prefix("arg:"))
@@ -133,11 +145,12 @@ fn output_reaches_the_log_before_the_process_exits() {
             std::thread::sleep(Duration::from_millis(10));
         }
     });
-    let code = execute(&request, std::io::sink(), std::io::sink()).expect("hold start");
+    let _slot = one_foreground();
+    let end = execute(&request, std::io::sink(), std::io::sink()).expect("hold start");
     let saw_before_return = seen.load(Ordering::Acquire);
     watcher.join().expect("watcher");
     let _ = std::fs::remove_file(&log);
-    assert_eq!(code, 0);
+    assert_eq!(end, ProcessEnd::Exited(0));
     assert!(
         saw_before_return,
         "log stayed empty until the process exited"
@@ -162,10 +175,11 @@ fn both_streams_are_in_the_log_and_the_passthrough() {
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = execute(&request, &mut out, &mut err).expect("tee start");
+    let _slot = one_foreground();
+    let end = execute(&request, &mut out, &mut err).expect("tee start");
     let logged = std::fs::read_to_string(&log).expect("log");
     let _ = std::fs::remove_file(&log);
-    assert_eq!(code, 0);
+    assert_eq!(end, ProcessEnd::Exited(0));
     assert!(logged.contains("arg:-workers"));
     assert!(logged.contains("witness-err"));
     let out = String::from_utf8(out).expect("stdout utf-8");
@@ -190,8 +204,9 @@ fn a_missing_program_is_not_exit_zero() {
         tlc_args: &[],
         env: &[],
     };
+    let _slot = one_foreground();
     let error = execute(&request, std::io::sink(), std::io::sink());
     let _ = std::fs::remove_file(&log);
     assert!(error.is_err());
-    assert_ne!(error, Ok(0));
+    assert_ne!(error, Ok(ProcessEnd::Exited(0)));
 }

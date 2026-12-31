@@ -168,6 +168,42 @@ fn a_process_group_reports_a_missing_cap_and_pin() {
     assert_eq!(report.kill_on_close, KillOnClose::OnDrop);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_reservation_installs_our_handler_and_drop_restores_the_previous_one() {
+    let _slot = super::stop_slot_test_lock();
+    let before_int = current_action(libc::SIGINT);
+    let before_term = current_action(libc::SIGTERM);
+    let held = super::process_group::reserve_stop().expect("reserve");
+    let installed = current_action(libc::SIGINT);
+    assert_ne!(
+        installed.sa_sigaction as usize,
+        before_int.sa_sigaction as usize
+    );
+    assert!(super::process_group::reserve_stop().is_none());
+    drop(held);
+    let after_int = current_action(libc::SIGINT);
+    let after_term = current_action(libc::SIGTERM);
+    assert_eq!(
+        after_int.sa_sigaction as usize,
+        before_int.sa_sigaction as usize
+    );
+    assert_eq!(after_int.sa_flags, before_int.sa_flags);
+    assert_eq!(
+        after_term.sa_sigaction as usize,
+        before_term.sa_sigaction as usize
+    );
+}
+
+#[cfg(unix)]
+fn current_action(signal: i32) -> libc::sigaction {
+    unsafe {
+        let mut action = std::mem::zeroed();
+        assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut action), 0);
+        action
+    }
+}
+
 #[test]
 fn killing_an_empty_tree_succeeds_twice() {
     let mut created = Containment::create(policy(None, false, None, false)).unwrap();
@@ -178,6 +214,7 @@ fn killing_an_empty_tree_succeeds_twice() {
 #[cfg(windows)]
 #[test]
 fn the_stop_slot_shares_the_job_and_a_clone_outlives_disarm() {
+    let _slot = super::stop_slot_test_lock();
     let job = super::job::Job::create(&policy(None, false, None, false)).unwrap();
     let other = super::job::Job::create(&policy(None, false, None, false)).unwrap();
     let first = super::job::arm_stop(&job).expect("arm");

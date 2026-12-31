@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::launch::{ForegroundRun, HeapGib, LaunchError, Request, Slot, execute};
+use crate::launch::{ForegroundRun, HeapGib, LaunchError, ProcessEnd, Request, Slot, execute};
 use crate::outcome::{self, Outcome, RunEnd};
 use crate::toolchain::{self, ResolveError};
 
@@ -168,8 +168,14 @@ where
         env,
     };
     match execute(&request, stdout, stderr) {
-        Ok(code) => ended(
+        Ok(ProcessEnd::Exited(code)) => ended(
             RunEnd::Exited(code),
+            String::new(),
+            Some(prepared.log.clone()),
+            Some(prepared.metadir.clone()),
+        ),
+        Ok(ProcessEnd::Stopped) => ended(
+            RunEnd::Stopped,
             String::new(),
             Some(prepared.log.clone()),
             Some(prepared.metadir.clone()),
@@ -239,6 +245,9 @@ fn scratch_paths(root: &Path, config: &Path) -> Result<(PathBuf, PathBuf), Comma
     let relative = config.strip_prefix(root).map_err(|_| {
         CommandOutcome::usage("config is not in the repository that holds the spec")
     })?;
+    if has_parent_component(relative) {
+        return Err(unresolved_parent(config));
+    }
     let file_name = relative
         .file_name()
         .filter(|name| !name.is_empty())
@@ -275,9 +284,27 @@ fn repository_root(spec: &Path) -> Option<PathBuf> {
     }
 }
 
+fn has_parent_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
+fn unresolved_parent(path: &Path) -> CommandOutcome {
+    CommandOutcome::usage(format!(
+        "{} contains an unresolved parent component",
+        path.display()
+    ))
+}
+
 fn absolute_file(path: &Path) -> Result<PathBuf, CommandOutcome> {
+    if has_parent_component(path) {
+        return Err(unresolved_parent(path));
+    }
     let absolute = std::path::absolute(path)
         .map_err(|_| CommandOutcome::usage(format!("cannot read {}", path.display())))?;
+    if has_parent_component(&absolute) {
+        return Err(unresolved_parent(&absolute));
+    }
     if !absolute.is_file() {
         return Err(CommandOutcome::usage(format!(
             "{} is not a file",

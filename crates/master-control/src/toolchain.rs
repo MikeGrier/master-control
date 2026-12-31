@@ -218,6 +218,8 @@ fn map_jar_error(err: JarPinError) -> ResolveError {
 }
 
 fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, ResolveError> {
+    #[cfg(test)]
+    let _stop_tests = crate::containment::stop_slot_test_lock();
     let mut containment =
         crate::containment::Containment::create(crate::containment::Policy::foreground())
             .map_err(|_| ResolveError::Probe)?;
@@ -228,6 +230,14 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Reserved before spawn. The probe is in its own group, so a console stop
+    // does not reach it unless this handler kills that group. The guard is
+    // held through the wait and the pipe readers, then dropped so the
+    // previous dispositions are restored before a later launch.
+    #[cfg(unix)]
+    let stop = containment
+        .reserve_foreground_stop()
+        .ok_or(ResolveError::Probe)?;
     // The probe child is in its own group before exec, so a timeout can kill
     // a descendant that inherited a pipe and not this process's group.
     #[cfg(unix)]
@@ -235,8 +245,25 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
         use std::os::unix::process::CommandExt;
         command.pre_exec(|| crate::containment::enter_own_process_group());
     }
+    // Suspended until add returns. A failed add does not resume the process.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+        command.creation_flags(CREATE_SUSPENDED);
+    }
     let mut child = command.spawn().map_err(|_| ResolveError::Probe)?;
-    let _ = containment.add(child.id());
+    if containment.add(child.id()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ResolveError::Probe);
+    }
+    #[cfg(windows)]
+    if !crate::containment::resume_primary_thread(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ResolveError::Probe);
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let started = Instant::now();
@@ -297,6 +324,8 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
             }
         }
     })?;
+    #[cfg(unix)]
+    drop(stop);
     if !status.success() {
         return Err(ResolveError::Probe);
     }

@@ -49,6 +49,28 @@ fn a_missing_spec_file_is_not_a_run() {
     assert_eq!(outcome.exit_code, outcome::exits::USAGE);
     assert!(outcome.end.is_none());
     assert_ne!(outcome.exit_code, tlc::COULD_NOT_RUN_EXIT);
+    assert!(!outcome.message.contains("unresolved parent"));
+}
+
+#[test]
+fn a_parent_component_in_the_spec_is_usage() {
+    let outcome = refuse(&["tlc", "run", "--spec", "nested/../spec.tla"]);
+    assert_eq!(outcome.outcome, outcome::Outcome::Usage);
+    assert!(outcome.message.contains("unresolved parent"));
+    assert!(outcome.end.is_none());
+}
+
+#[test]
+fn a_parent_component_in_the_config_is_usage() {
+    let spec = std::env::temp_dir().join(format!("mc-parent-spec-{}.tla", std::process::id()));
+    std::fs::write(&spec, "---- MODULE spec ----\n====\n").expect("spec");
+    let spec = spec.to_str().expect("spec utf-8");
+    let outcome = refuse(&["tlc", "run", "--spec", spec, "--config", "../outside.cfg"]);
+    let _ = std::fs::remove_file(spec);
+    assert_eq!(outcome.outcome, outcome::Outcome::Usage);
+    assert!(outcome.message.contains("unresolved parent"));
+    assert!(outcome.message.contains("../outside.cfg"));
+    assert!(outcome.end.is_none());
 }
 
 fn refuse(args: &[&str]) -> CommandOutcome {
