@@ -1,0 +1,20 @@
+# Copyright (c) 2026 Mike Grier
+
+[workspace]
+members = ["crates/master-control"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0" # x-release-please-version
+authors = ["Mike Grier <mjg@grier.tv>"]
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/MikeGrier/master-control"
+homepage = "https://github.com/MikeGrier/master-control"
+publish = true
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

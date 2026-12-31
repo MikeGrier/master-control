@@ -1,0 +1,389 @@
+<!-- Copyright (c) Michael Grier. -->
+
+# Design notes
+
+Living record of decisions for this repository. Append a decision here when it is made.
+Do not treat a proposal in another document as decided merely because it was discussed.
+
+The feature inventory copied from Canopy is
+[docs/Canopy-TLC-tooling.md](docs/Canopy-TLC-tooling.md). That document describes Canopy's
+tools and proposes a Rust toolset. It is input. Where this note and that document
+disagree, this note wins. Canopy's published tools are PowerShell. Claims in that
+inventory of a Rust TLC runner are ahead of Canopy's main branch and are not a
+dependency of this repository.
+
+No runner code exists yet. The session that produced the decisions below was 2026-12-30.
+
+## TLC run owner
+
+### What it is
+
+One background process owns TLC for the logged-on user. It runs as that user, in
+that user's session, on Windows, Linux, and macOS. It is not a privileged system
+service: not a Windows service in session 0, not a system-wide systemd unit, and
+not a macOS LaunchDaemon. Clients attach to it. Clients do not start `java`.
+
+Three clients, one owner:
+
+- an MCP server, for an agent in the editor;
+- a CLI, for an agent when MCP is down;
+- a ratatui TUI, for the engineer to watch workers and the work they are doing.
+
+`tpu-mcp` is one data point about an MCP client. It is not the architecture. MCP is
+one client of the owner, not the owner.
+
+### Decisions
+
+1. **Replace PowerShell. Do not wrap it.** The cost being removed is the scripting
+   host, not only the syntax. The inventory is the feature baseline the Rust toolset
+   starts from.
+
+2. **The owner is a per-user background process in the logged-on session.** Git
+   authorization is the user's. A process running as another account cannot use it.
+   On Windows that rules out a session-0 service. On Linux it rules out a system
+   unit. On macOS it rules out a LaunchDaemon. The owner does not prompt. Push
+   rights to the queue ref are verified before it is launched, and a launch that
+   cannot push does not start.
+
+3. **A git credential is not a Windows token.** A Windows access token is a kernel
+   object: a child inherits it, and an already-running process receives it only by
+   duplication or by being started again. The `gh` credential is an entry in the
+   user credential store, read when git calls the helper. Two processes running as
+   the same user see the same entry. Nothing is copied across the process boundary.
+
+   The owner therefore never receives a token string, a copied PAT, `GH_TOKEN`, or a
+   token on its command line. Those bypass the store, and a copied token does not
+   renew. `gh` is the HTTPS credential helper, using its expiring OAuth credentials.
+   A push over HTTPS refreshes when git asks the helper. A fetch refreshes only when
+   git asks the helper. An anonymous fetch of a public repository does not.
+
+4. **One writer pushes.** Refresh-token rotation can revoke the other refresher if
+   the client and the owner both refresh. The owner is the writer. The client
+   refreshes the store only after the owner reports that a push failed, and the
+   owner then retries against the same store.
+
+5. **Restarting the owner does not transfer a credential.** A restart exists so the
+   new process can reopen the containment objects it already created. The new
+   process runs as the user and reads the store. It does not inherit a token from
+   the process that started it. Identity is what matters: the process must be the
+   user, in the user's session, or it cannot read the store. A Windows access token
+   is one platform's expression of that identity, not a credential to copy.
+
+6. **A verb that can start or record work checks that the owner can push before the
+   verb is accepted.** The negotiation is that check, then a refresh in the user
+   session, then a retry. It is not a handoff of a token.
+
+7. **Keep-alive pushes exist only while TLC is running.** The interval is 15
+   minutes. That push renews the claim lease and is the status update. A claim, a
+   result, or a renewal already counts, so a keep-alive is written only when nothing
+   else has been pushed in the interval. While TLC is running there is always status
+   to report. When nothing is running, the owner does not push. An expired token is
+   then acceptable.
+
+8. **A client that is only watching does not need the owner.** It fetches the queue
+   branch itself. It does not start the owner to do that, and it does not push. If
+   the fetch cannot authenticate, the watch fails and the person at the keyboard
+   signs in again. Regularity is not a reason to keep a writer alive.
+
+### Working model
+
+These points were set down in the same session as the basis for the owner. They are
+the model to build from. A later session can revise them by recording the revision
+here.
+
+**Two locks, acquired in order.** A git claim is cross-machine ownership of a queue
+item. It is not a CPU assignment. The owner reserves a local slot first, then pushes
+the claim. The slot is released only when the job is confirmed dead. Releasing it
+because the owner restarted, while `java` is still alive, would let a second launch
+share the same CPUs.
+
+**Containment is a concept. A job object is its Windows backend.** Each run has a
+named containment object that outlives the owner. Children stay in it. Killing it
+kills the tree. The death of a client does not kill `java`, and the death of the
+owner does not either. A restarted owner reopens the object by its stable name.
+
+The operations are the same on every host: create, reopen, add the process, kill
+the tree, and, where the OS allows it, cap memory and restrict CPUs. The backends
+differ in what they can enforce:
+
+- Windows: a named job object. Breakaway off. `KILL_ON_JOB_CLOSE` off.
+  `TerminateJobObject` kills the tree. CPU and memory limits are available.
+- Linux: a cgroup v2 named for the run, created through the user service manager
+  when one is present. The cgroup stays while `java` is in it, so the owner can
+  die and reopen it by name. `cgroup.kill` kills the tree. Memory and cpuset
+  controls are available when the user has a delegated cgroup. Without that, the
+  backend falls back to a process group: the tree can still be killed, and the
+  missing cap is reported. It is not pretended.
+- macOS: a process group, recorded by its stable name in the local ledger. The
+  tree can be killed, and a restarted owner can find it. There is no job-object
+  equivalent for a hard memory cap or a hard CPU pin. The slot schedule still
+  applies. The status says the OS enforcement is absent.
+
+**A slot is CPUs plus heap, assigned by the owner before the OS is asked.** Java
+is told the same width with `-XX:ActiveProcessorCount` and `-workers` on every
+host. That flag is the portable assignment. The OS constraint is the backstop, and
+only where the backend has one. Prefer a locality domain when the topology is
+visible: a CCD on Windows or Linux, a NUMA node, or an Apple performance cluster.
+Do not scatter sibling threads. Where the topology is not visible, the slot is
+still a count. The memory cap, on backends that have one, is a backstop above
+`-Xmx`, not equal to it: `-Xss1g` reserves a large stack per thread and commits it
+as used, so a limit set to the heap alone will kill a healthy run.
+
+**The git queue is the inventory's queue.** An orphan branch, sharing no history
+with source. `items/`, `claims/`, and `results/`. A fast-forward push is the
+compare-and-swap. Workers never merge, because a merge can combine two claims that
+a fast-forward would refuse. Checkpoints stay out of git. The original host has
+first refusal on its own expired claim for a grace period, because its checkpoint
+is local. Another host takes the item only after that grace, and then the run
+restarts. The inventory's ten-to-twenty-minute lease is the same push as decision 7.
+
+**The binary and the TLC runtime are distributed separately.** `cargo install`
+builds from crates.io. `cargo binstall` downloads a prebuilt binary from a GitHub
+release. Neither archive contains a JDK. A crate cannot: crates.io limits an
+upload to 10 MB. Both install paths then use the same toolchain verb.
+
+`master-control toolchain install` downloads one pinned JDK archive for the host
+target and the pinned `tla2tools.jar`, checks their digests, and unpacks them in
+the user cache, keyed by digest. The archive is the zip on Windows and the tar.gz
+on Linux and macOS. The exe, msi, and pkg installers are not used. The owner runs
+that `java` by absolute path. A system `java` is ignored. No installer, no
+administrator, and no PATH change. The pin is a specific build, not a floating
+major-version URL, and it travels with the binary. A new pin is a new release,
+not a floating "latest". The owner does not download the toolchain itself. A verb
+that needs TLC fails with the toolchain missing, and the client runs the install
+in the foreground.
+
+Two builds are offered, and a third is a required test. TLC documents only Java
+11 or newer. It names no vendor. The default is the Microsoft Build of OpenJDK,
+the build Canopy already pinned. It publishes archives for Windows, Linux, and
+macOS, on x64 and AArch64. The alternate, selected explicitly, is Eclipse
+Temurin, the Adoptium build of the same Java version. It is the build for a
+person who refuses a Microsoft download. Both are GPLv2 with the Classpath
+Exception, and both publish a zip or tar.gz and a checksum for each target.
+
+Amazon Corretto is not a third install choice. It is a JDK the tool must be
+shown to run correctly. The same TLC jar, the same JVM flags, and the same
+outcome classification are run on a pinned Corretto archive in CI. A passing
+run there is the validation. A Corretto found on `PATH` is still ignored. The
+test pin is a specific build and digest, kept for the test, not offered by
+`toolchain install`.
+
+Azul Zulu, IBM Semeru, BellSoft Liberica, Oracle JDK, and the other OpenJDK
+builds are not listed and are not validation targets. TLC does not prefer them.
+Adding one would mean pinning it and testing it. A later vendor is a new pin,
+not a path the user supplies.
+
+The digest is the identity. The URL is only a location. Upstream TLC assets are
+mutable, so a mismatch fails closed. The primary locations are the selected JDK
+archive and the TLA+ release. The same bytes may also be attached to this
+repository's release as a fallback. Rehosting a JDK means keeping that build's
+license notice with the asset.
+
+The README directs a person, or that person's agent, to three things: install the
+binary, run the toolchain verb, and configure MCP. The MCP command is the same
+binary in another mode. It attaches to the owner. It does not contain Java. The
+editor list covers the common stdio MCP clients, not one product. TLAPS is a
+separate toolchain and is not part of this install.
+
+This distribution story is the working baseline. The release workflow does not yet
+upload prebuilt binaries, so `cargo binstall` has no asset until that exists.
+
+### Not decided
+
+- Whether one owner process serves every repository, or each repository has its own.
+  Decided: the process runs as the user in the user session. Not decided: how many
+  such processes, or where each keeps its state.
+- How a client finds the running owner. The concept is a per-user local socket.
+  The transport is a named pipe on Windows and a Unix socket on Linux and macOS.
+  The path and the handshake are not chosen.
+- The grace period after which another host may take an expired claim.
+- Which CPU control each backend uses when several are available. Windows can use
+  a job CPU set, an affinity mask, or processor groups. Linux can use a cpuset.
+  macOS cannot hard-pin. The slot is still assigned. The control is not chosen.
+- Whether TLC is read through `-tool` messages, JMX, or its log. The inventory
+  prefers a structured channel. This session did not choose.
+- What status is collected beyond the inventory's heartbeat. More will be collected.
+  The fields are not chosen.
+- Which inventory features are in the first milestone. Replacement of PowerShell is
+  decided. The order of sweeps, probes, other provers, and trace tooling is not.
+- The JDK and TLC pins for this repository. They are whatever this repository's
+  runners record, not Canopy's pins.
+
+## Plan: a TLA+ model of the queue
+
+The git queue is the protocol worth checking before any worker is written. TLC
+checking that model does not depend on the queue implementation. The
+implementation is what the model is about. The infrastructure that runs the
+check is a pinned `java` and a pinned `tla2tools.jar`. Using the queue service
+to validate the queue model would be circular.
+
+No spec is written yet. This is the plan for writing one.
+
+### What the model is
+
+One spec, `Queue`, at `crates/master-control/spec/Queue.tla`, with a sibling
+`Queue.cfg`. That is the layout the runners already expect. It is hand-written
+TLA+, not PlusCal. The actions are the protocol. A generated facade or a module
+chain waits until the spec actually hits this repository's source-module size
+limit. That limit is not recorded yet.
+
+The model is the remote ref and each host's view of it. It is not the JSON
+layout, the trace bytes, the credential store, the editor clients, or the
+containment backend. A job is a boolean: alive or dead. A slot is reserved or
+free. Those two locals exist only because the protocol couples them to the
+push.
+
+The remote ref is one linear history. A push is accepted only when the
+pusher's parent is the current tip. There is no merge action in the safety
+model. A host has a fetched tip and may hold one unpushed commit. A refused
+push discards that commit and does not leave the host believing the commit
+happened. Modeling only the successful compare-and-swap would hide the bug the
+protocol exists to prevent: two hosts fetch the same tip, both prepare a
+claim, and the loser acts on a claim the remote never accepted.
+
+### What it must show
+
+These are the checks. A later draft that cannot state one of them is not this
+model.
+
+1. On the remote ref, an item has at most one live claim and at most one
+   result. The result commit removes the claim. A claim and a result for the
+   same item are not both present.
+2. A host treats itself as the owner of an item only when the remote claim
+   names it. A rejected push does not confer ownership.
+3. A non-original host does not take an expired claim during the original
+   host's grace period. The original host may. After grace, another host may,
+   and the run restarts because the checkpoint is not in git. The model records
+   that restart. It does not model the checkpoint bytes.
+4. At most one host has a live job for an item. Reserving a slot happens
+   before the push. Losing the push releases that reservation, because no job
+   was started. Restarting the owner does not release a slot whose job is
+   still alive. A second host cannot start a job for that item while the first
+   job lives.
+5. A keep-alive push exists in the model only while a job is alive. It is the
+   same push as a lease renewal. An idle host has no renewal action.
+
+Liveness is a separate configuration, not part of the safety model. With
+fairness, a finite number of hosts, and jobs that terminate, every item
+reaches a result. That configuration stays small enough to finish. It is not
+allowed to weaken the safety actions to make the run shorter.
+
+### Configurations
+
+`Queue.cfg` is the safety model: two or three hosts, one item, then a second
+configuration with two items. Lease and grace are small constants, not clocks.
+The original host is distinguished, so host symmetry waits until first refusal
+has been checked without it.
+
+Two negative controls sit beside it and state the invariant they must violate:
+
+- `Queue-merge.cfg` adds a merge. The one-claim invariant must fail, which is
+  why workers never merge.
+- `Queue-release.cfg` releases a slot when the owner restarts while the job is
+  alive. The one-job invariant must fail.
+
+A header with no stated outcome is not a pass. That rule already applies once
+a runner exists.
+
+### Order of work
+
+1. Write the safety core: fetch, an unpushed claim, an accepted push, and a
+   rejected push. Check the ownership invariant before adding time.
+2. Add the lease and the renewal push. Check that a lost renewal is a lost
+   claim, not a local belief.
+3. Add grace and first refusal. Check the negative merge configuration.
+4. Add the slot and the job boolean. Check the negative release configuration.
+5. Add the small liveness configuration last.
+
+Each step is checked before the next step adds state. The first check does not
+wait for the owner, the git queue, or the MCP server.
+
+### How it is run
+
+The blocker is the missing pin, not the missing service. This repository has
+no runner and no recorded JDK or TLC digest. The instruction file forbids
+creating those runners merely to satisfy the file, and it forbids an unpinned
+download. Writing the spec does not need either.
+
+The first run is the foreground executor below, launching the pinned `java`
+on the pinned jar against this spec. That is a direct TLC run. It is not a
+job submitted through the queue. The queue implementation comes after
+the safety model has held. A later refinement, or a trace of the Rust owner
+checked against this spec, is how the code is shown to follow the model. A
+green TLC run does not prove the Rust code.
+
+## Plan: the first TLC executor
+
+The thing to build first is the launch path the owner will keep. It is not a
+script beside the service, and it is not the service. A throwaway runner would
+be finished sooner and then thrown away. The foreground command is the owner
+for the length of one run. Later the background process calls the same
+function. No second program starts `java`.
+
+### What is built
+
+One crate, the existing `master-control` crate, stops being a placeholder.
+Three modules, and one command:
+
+- `toolchain` resolves the pinned JDK and the pinned `tla2tools.jar` by
+  absolute path and checks the recorded digest. It does not search `PATH`.
+- `launch` builds the one JVM argument list, creates the containment object,
+  starts `java` inside it, and tees both streams to the log as they arrive.
+- `outcome` is the vocabulary. TLC's exit is the first classification.
+  Stopped, timed out, and could not run are not a pass.
+- `master-control tlc run --spec <path>` is the foreground owner. It calls
+  those three and exits with TLC's code. The log goes to
+  `.scratch/tlc/<name>.out`. State goes under `.scratch/tlc/states/<config>`.
+  The run passes `-noGenerateSpecTE` and `-metadir`. It runs from the spec's
+  directory.
+
+The containment trait is part of this cut, not a later wrapping. On Windows
+the backend is a job object with breakaway off, so ending the command kills
+the tree. `KILL_ON_JOB_CLOSE` stays off only once a run is meant to outlive
+the process. A foreground run may set it, because this process is the owner
+and it is not coming back. The Linux and macOS backends are the process-group
+fallback already recorded. They are real backends, not `cfg` stubs that fail
+to compile elsewhere.
+
+The JVM flags that are already decided travel with this command:
+`-XX:ActiveProcessorCount` and `-workers` set to the slot width, `-Xmx` from
+the requested heap, `-Xss1g`, and `-XX:+UseParallelGC`. A one-run command has
+one slot, the whole request. It does not schedule.
+
+### What is not built
+
+MCP, the TUI, the local socket, the git queue, keep-alive, and the download
+of a JDK the machine does not have. The queue model is what this command
+checks. Implementing the queue in order to check the model would be circular.
+The download verb is the same resolver pointed at the cache. It is the next
+use of `toolchain`, not a requirement for a machine that already has the
+pinned build.
+
+### The pin on this machine
+
+The installed JDK is Microsoft OpenJDK 25.0.5.1, build 25.0.5.1+2-LTS,
+`JAVA_HOME` at `C:\Program Files\Microsoft\jdk-25.0.5.103-hotspot\`. The pin
+records that build and a digest of the archive, not the installer path. The
+resolver may use this install only when its `java` reports that build. The
+reported build is the token after `(build `, before a comma, whitespace, or
+the closing parenthesis, and every such line must report the same token.
+The archive digest identifies the zip, not `java.exe`. The digest of
+`tla2tools.jar` must match the tlc pin. A different `java` on `PATH` is
+still ignored. The `tla2tools.jar` pin is a release asset and its
+SHA-256, recorded before the first download. The jar is cached under the user
+cache, keyed by that digest.
+
+### Order
+
+1. Record both pins. Refuse to launch without them.
+2. `toolchain`, `launch`, `outcome`, and `tlc run`, with the Windows job
+   object on the spawn path.
+3. A spec small enough to prove the command: one invariant that holds, and
+   one configuration that must violate. This is the runner's own check. It is
+   not the queue model.
+4. The queue safety core, step 1 of the queue plan, run by this command.
+
+Steps 1 and 2 are the work that remains in the owner. Step 3 exists so a
+failure is known to be the runner before the protocol model is blamed. Step 4
+is the first proof. The queue plan's later steps use the same command and do
+not add a second launcher.

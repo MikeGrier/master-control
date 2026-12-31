@@ -1,0 +1,18 @@
+{
+  "copyright": "Copyright (c) Michael Grier.",
+  "breaking_change": "Changing a digest is a breaking change. The digest is the identity of the pinned bytes. The URL is only a location. A new digest is a new release of this tool.",
+  "jdk": {
+    "vendor": "Microsoft Build of OpenJDK",
+    "build": "25.0.5.1+2-LTS",
+    "target": "x86_64-pc-windows-msvc",
+    "archive": "zip",
+    "archive_url": "https://aka.ms/download-jdk/microsoft-jdk-25.0.5.1-1-windows-x64.zip",
+    "sha256": "0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee",
+    "installed_tree": "An installed tree may be used only when java reports build 25.0.5.1+2-LTS. The archive digest identifies the zip, not java.exe. The digest of tla2tools.jar must match the tlc pin. The installer path is not the pin. PATH is not searched."
+  },
+  "tlc": {
+    "asset": "tla2tools.jar",
+    "asset_url": "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar",
+    "sha256": "649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"
+  }
+}

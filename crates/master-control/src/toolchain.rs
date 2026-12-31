@@ -1,0 +1,324 @@
+// Copyright (c) Michael Grier.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+const SHA256_HEX_LEN: usize = 64;
+const JAR_FILE_NAME: &str = "tla2tools.jar";
+const JAVA_VERSION_ARG: &str = "-version";
+const BUILD_PREFIX: &str = "(build ";
+const JAVA_PROBE_WAIT: Duration = Duration::from_secs(5);
+const JAVA_PROBE_POLL: Duration = Duration::from_millis(20);
+
+/// Which host convention `toolchain_cache_dir` applies. The running host is
+/// selected by `user_toolchain_cache`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheOs {
+    Windows,
+    Macos,
+    Linux,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum JarPinError {
+    Unpinned,
+    DigestMismatch,
+    Missing,
+    Store,
+}
+
+impl std::fmt::Display for JarPinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unpinned => write!(f, "tla2tools.jar digest is not pinned"),
+            Self::DigestMismatch => write!(f, "tla2tools.jar digest does not match the pin"),
+            Self::Missing => write!(f, "pinned tla2tools.jar is not in the cache"),
+            Self::Store => write!(f, "pinned tla2tools.jar could not be stored"),
+        }
+    }
+}
+
+impl std::error::Error for JarPinError {}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    encode_hex(Sha256::digest(bytes).as_slice())
+}
+
+/// Cache directory for pinned toolchain files.
+///
+/// The digest is a directory name under this root, so two pins cannot share a
+/// file. A reader refuses bytes that do not hash to that name.
+pub fn toolchain_cache_dir(
+    os: CacheOs,
+    local_app_data: Option<&Path>,
+    xdg_cache: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let base = match os {
+        CacheOs::Windows => local_app_data?.to_path_buf(),
+        CacheOs::Macos => home?.join("Library").join("Caches"),
+        CacheOs::Linux => match xdg_cache {
+            Some(dir) => dir.to_path_buf(),
+            None => home?.join(".cache"),
+        },
+    };
+    Some(base.join("master-control").join("toolchain"))
+}
+
+/// A pin the resolver can enforce. The JDK digest identifies the archive.
+/// It is not the digest of `java.exe`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolchainPin {
+    pub jdk_build: String,
+    pub jdk_archive_sha256: String,
+    pub tlc_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedToolchain {
+    pub java: PathBuf,
+    pub jar: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    MissingPin,
+    JavaNotAbsolute,
+    BuildMismatch,
+    DigestMismatch,
+    MissingJar,
+    Probe,
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingPin => write!(f, "toolchain pin is missing"),
+            Self::JavaNotAbsolute => write!(f, "java path is not absolute"),
+            Self::BuildMismatch => write!(f, "java build is not the pin"),
+            Self::DigestMismatch => write!(f, "tla2tools.jar digest does not match the pin"),
+            Self::MissingJar => write!(f, "pinned tla2tools.jar is not in the cache"),
+            Self::Probe => write!(f, "java build could not be read"),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// Read the pin. A missing file, a field that is not there, or a digest that
+/// is not 64 lowercase hex digits is not a pin a launch may use.
+pub fn load_pin(path: &Path) -> Result<ToolchainPin, ResolveError> {
+    let text = std::fs::read_to_string(path).map_err(|_| ResolveError::MissingPin)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| ResolveError::MissingPin)?;
+    let jdk_build = value["jdk"]["build"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let jdk_archive_sha256 = value["jdk"]["sha256"].as_str().unwrap_or("");
+    let tlc_sha256 = value["tlc"]["sha256"].as_str().unwrap_or("");
+    if jdk_build.is_empty()
+        || require_digest(jdk_archive_sha256).is_err()
+        || require_digest(tlc_sha256).is_err()
+    {
+        return Err(ResolveError::MissingPin);
+    }
+    Ok(ToolchainPin {
+        jdk_build,
+        jdk_archive_sha256: jdk_archive_sha256.to_string(),
+        tlc_sha256: tlc_sha256.to_string(),
+    })
+}
+
+/// Resolve `java` and the cached jar. `java` must already be an absolute path.
+/// `PATH` is not consulted. The archive digest is required to be pinned and is
+/// not compared to the executable: that digest identifies the zip.
+pub fn resolve(
+    pin: &ToolchainPin,
+    java: &Path,
+    cache_root: &Path,
+) -> Result<ResolvedToolchain, ResolveError> {
+    resolve_reported(pin, java, cache_root, probe_java)
+}
+
+fn resolve_reported(
+    pin: &ToolchainPin,
+    java: &Path,
+    cache_root: &Path,
+    probe: impl FnOnce(&Path) -> Result<String, ResolveError>,
+) -> Result<ResolvedToolchain, ResolveError> {
+    if pin.jdk_build.is_empty()
+        || require_digest(&pin.jdk_archive_sha256).is_err()
+        || require_digest(&pin.tlc_sha256).is_err()
+    {
+        return Err(ResolveError::MissingPin);
+    }
+    if !java.is_absolute() {
+        return Err(ResolveError::JavaNotAbsolute);
+    }
+    let reported = probe(java)?;
+    if reported != pin.jdk_build {
+        return Err(ResolveError::BuildMismatch);
+    }
+    let jar = open_cached_jar(cache_root, &pin.tlc_sha256).map_err(map_jar_error)?;
+    Ok(ResolvedToolchain {
+        java: java.to_path_buf(),
+        jar,
+    })
+}
+
+fn map_jar_error(err: JarPinError) -> ResolveError {
+    match err {
+        JarPinError::Unpinned => ResolveError::MissingPin,
+        JarPinError::DigestMismatch => ResolveError::DigestMismatch,
+        JarPinError::Missing | JarPinError::Store => ResolveError::MissingJar,
+    }
+}
+
+fn probe_java(java: &Path) -> Result<String, ResolveError> {
+    let mut child = Command::new(java)
+        .arg(JAVA_VERSION_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| ResolveError::Probe)?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < JAVA_PROBE_WAIT => {
+                std::thread::sleep(JAVA_PROBE_POLL);
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ResolveError::Probe);
+            }
+            Err(_) => return Err(ResolveError::Probe),
+        }
+    };
+    if !status.success() {
+        return Err(ResolveError::Probe);
+    }
+    let mut text = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut text);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut text);
+    }
+    reported_build(&text).ok_or(ResolveError::BuildMismatch)
+}
+
+/// Build id after `(build `. The VM line keeps extra fields in the same
+/// parentheses (`25.0.5.1+2-LTS, mixed mode, sharing`); the id stops at the
+/// first comma, whitespace, or closing parenthesis.
+fn reported_build(text: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines() {
+        let Some(start) = line.find(BUILD_PREFIX) else {
+            continue;
+        };
+        let rest = &line[start + BUILD_PREFIX.len()..];
+        let end = rest
+            .find(|c: char| c == ',' || c == ')' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let build = &rest[..end];
+        if build.is_empty() {
+            return None;
+        }
+        match &found {
+            None => found = Some(build.to_string()),
+            Some(previous) if previous == build => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+pub fn user_toolchain_cache() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    toolchain_cache_dir(
+        host_cache_os(),
+        local.as_deref(),
+        xdg.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn host_cache_os() -> CacheOs {
+    if cfg!(target_os = "windows") {
+        CacheOs::Windows
+    } else if cfg!(target_os = "macos") {
+        CacheOs::Macos
+    } else {
+        CacheOs::Linux
+    }
+}
+
+/// Store `bytes` only when they hash to `expected_sha256`. A mismatch leaves
+/// the cache unchanged. An unpinned digest stores nothing.
+pub fn cache_jar(
+    cache_root: &Path,
+    expected_sha256: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, JarPinError> {
+    let expected = require_digest(expected_sha256)?;
+    if sha256_hex(bytes) != expected {
+        return Err(JarPinError::DigestMismatch);
+    }
+    let dir = cache_root.join(&expected);
+    std::fs::create_dir_all(&dir).map_err(|_| JarPinError::Store)?;
+    let dest = dir.join(JAR_FILE_NAME);
+    let partial = dir.join("tla2tools.jar.partial");
+    std::fs::write(&partial, bytes).map_err(|_| JarPinError::Store)?;
+    if dest.exists() {
+        std::fs::remove_file(&dest).map_err(|_| JarPinError::Store)?;
+    }
+    std::fs::rename(&partial, &dest).map_err(|_| JarPinError::Store)?;
+    open_cached_jar(cache_root, &expected)
+}
+
+/// Return the cached jar only when its bytes hash to the pin. A missing pin,
+/// a missing file, or a digest mismatch is not a path a launch may use.
+pub fn open_cached_jar(cache_root: &Path, expected_sha256: &str) -> Result<PathBuf, JarPinError> {
+    let expected = require_digest(expected_sha256)?;
+    let dest = cache_root.join(&expected).join(JAR_FILE_NAME);
+    let bytes = std::fs::read(&dest).map_err(|_| JarPinError::Missing)?;
+    if sha256_hex(&bytes) != expected {
+        return Err(JarPinError::DigestMismatch);
+    }
+    Ok(dest)
+}
+
+fn require_digest(expected_sha256: &str) -> Result<String, JarPinError> {
+    if expected_sha256.len() != SHA256_HEX_LEN || !expected_sha256.bytes().all(is_lower_hex) {
+        return Err(JarPinError::Unpinned);
+    }
+    Ok(expected_sha256.to_string())
+}
+
+fn is_lower_hex(byte: u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,17 @@
+# Copyright (c) Michael Grier.
+
+[package]
+name = "master-control"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Placeholder workspace member so the repository can build before real crates land."
+
+[dependencies]
+serde_json = "1.0.158"
+sha2 = "0.11.3"
