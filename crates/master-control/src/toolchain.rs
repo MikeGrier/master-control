@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 const SHA256_HEX_LEN: usize = 64;
 const JAR_FILE_NAME: &str = "tla2tools.jar";
+const TLC_CURRENT: &str = "tlc-current";
 const JAVA_VERSION_ARG: &str = "-version";
 const BUILD_PREFIX: &str = "(build ";
 const JAVA_PROBE_WAIT: Duration = Duration::from_secs(5);
@@ -38,10 +39,10 @@ pub enum JarPinError {
 impl std::fmt::Display for JarPinError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unpinned => write!(f, "tla2tools.jar digest is not pinned"),
-            Self::DigestMismatch => write!(f, "tla2tools.jar digest does not match the pin"),
-            Self::Missing => write!(f, "pinned tla2tools.jar is not in the cache"),
-            Self::Store => write!(f, "pinned tla2tools.jar could not be stored"),
+            Self::Unpinned => write!(f, "tla2tools.jar digest is not 64 lowercase hex digits"),
+            Self::DigestMismatch => write!(f, "tla2tools.jar digest does not match"),
+            Self::Missing => write!(f, "tla2tools.jar is not in the cache"),
+            Self::Store => write!(f, "tla2tools.jar could not be stored"),
             Self::CacheRootNotAbsolute => write!(f, "cache root is not absolute"),
         }
     }
@@ -81,12 +82,16 @@ fn linux_absolute(path: &Path) -> bool {
 }
 
 /// A pin the resolver can enforce. The JDK digest identifies the archive.
-/// It is not the digest of `java.exe`.
+/// It is not the digest of `java.exe`. The TLC fields name the release a
+/// download uses. They are not a jar digest, and resolve does not compare
+/// them to the cached file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolchainPin {
     pub jdk_build: String,
     pub jdk_archive_sha256: String,
-    pub tlc_sha256: String,
+    pub tlc_version: String,
+    pub tlc_asset_url: String,
+    pub tlc_release_api: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,8 +117,8 @@ impl std::fmt::Display for ResolveError {
             Self::MissingPin => write!(f, "toolchain pin is missing"),
             Self::JavaNotAbsolute => write!(f, "java path is not absolute"),
             Self::BuildMismatch => write!(f, "java build is not the pin"),
-            Self::DigestMismatch => write!(f, "tla2tools.jar digest does not match the pin"),
-            Self::MissingJar => write!(f, "pinned tla2tools.jar is not in the cache"),
+            Self::DigestMismatch => write!(f, "tla2tools.jar digest does not match"),
+            Self::MissingJar => write!(f, "tla2tools.jar is not in the cache"),
             Self::CacheRootNotAbsolute => write!(f, "cache root is not absolute"),
             Self::Probe => write!(f, "java build could not be read"),
         }
@@ -129,8 +134,10 @@ pub fn load_pin(path: &Path) -> Result<ToolchainPin, ResolveError> {
     parse_pin(&text)
 }
 
-/// Read a pin from text. A field that is not there, or a digest that is not
-/// 64 lowercase hex digits, is not a pin a launch may use.
+/// Read a pin from text. A missing JDK field, a JDK digest that is not 64
+/// lowercase hex digits, an empty TLC version, or a TLC URL that is not
+/// `https` is not a pin a launch may use. A TLC digest in the text is not
+/// read.
 pub fn parse_pin(text: &str) -> Result<ToolchainPin, ResolveError> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|_| ResolveError::MissingPin)?;
@@ -140,24 +147,39 @@ pub fn parse_pin(text: &str) -> Result<ToolchainPin, ResolveError> {
         .trim()
         .to_string();
     let jdk_archive_sha256 = value["jdk"]["sha256"].as_str().unwrap_or("");
-    let tlc_sha256 = value["tlc"]["sha256"].as_str().unwrap_or("");
+    let tlc = &value["tlc"];
+    let tlc_version = tlc["version"].as_str().unwrap_or("").trim().to_string();
+    let tlc_asset_url = tlc["asset_url"].as_str().unwrap_or("").trim().to_string();
+    let tlc_release_api = tlc["release_api"].as_str().unwrap_or("").trim().to_string();
     if jdk_build.is_empty()
         || require_digest(jdk_archive_sha256).is_err()
-        || require_digest(tlc_sha256).is_err()
+        || tlc_version.is_empty()
+        || !is_https_url(&tlc_asset_url)
+        || !is_https_url(&tlc_release_api)
     {
         return Err(ResolveError::MissingPin);
     }
     Ok(ToolchainPin {
         jdk_build,
         jdk_archive_sha256: jdk_archive_sha256.to_string(),
-        tlc_sha256: tlc_sha256.to_string(),
+        tlc_version,
+        tlc_asset_url,
+        tlc_release_api,
     })
+}
+
+fn is_https_url(value: &str) -> bool {
+    value
+        .strip_prefix("https://")
+        .is_some_and(|rest| !rest.is_empty())
 }
 
 /// Resolve `java` and the cached jar. `java` and `cache_root` must already be
 /// absolute paths. A relative cache root is refused; it is not rewritten.
 /// `PATH` is not consulted. The archive digest is required to be pinned and is
-/// not compared to the executable: that digest identifies the zip.
+/// not compared to the executable: that digest identifies the zip. The jar is
+/// the one the last successful store recorded. Its bytes are checked against
+/// that recorded digest, not against a digest in the pin.
 pub fn resolve(
     pin: &ToolchainPin,
     java: &Path,
@@ -187,7 +209,9 @@ fn resolve_reported(
 ) -> Result<ResolvedToolchain, ResolveError> {
     if pin.jdk_build.is_empty()
         || require_digest(&pin.jdk_archive_sha256).is_err()
-        || require_digest(&pin.tlc_sha256).is_err()
+        || pin.tlc_version.is_empty()
+        || !is_https_url(&pin.tlc_asset_url)
+        || !is_https_url(&pin.tlc_release_api)
     {
         return Err(ResolveError::MissingPin);
     }
@@ -201,7 +225,8 @@ fn resolve_reported(
     if reported != pin.jdk_build {
         return Err(ResolveError::BuildMismatch);
     }
-    let jar = open_cached_jar(cache_root, &pin.tlc_sha256).map_err(map_jar_error)?;
+    let digest = read_current_digest(cache_root).map_err(map_jar_error)?;
+    let jar = open_cached_jar(cache_root, &digest).map_err(map_jar_error)?;
     Ok(ResolvedToolchain {
         java: java.to_path_buf(),
         jar,
@@ -398,7 +423,9 @@ fn host_cache_os() -> CacheOs {
 }
 
 /// Store `bytes` only when they hash to `expected_sha256`. A mismatch leaves
-/// the cache unchanged. An unpinned digest stores nothing.
+/// the cache unchanged, including the recorded current digest. A digest that
+/// is not 64 lowercase hex digits stores nothing. A successful store records
+/// that digest as the jar a launch opens.
 pub fn cache_jar(
     cache_root: &Path,
     expected_sha256: &str,
@@ -413,7 +440,7 @@ pub fn cache_jar(
     std::fs::create_dir_all(&dir).map_err(|_| JarPinError::Store)?;
     let dest = dir.join(JAR_FILE_NAME);
     if cached_matches(&dest, &expected) {
-        return Ok(dest);
+        return publish_current(cache_root, &expected, dest);
     }
     let partial = dir.join(staging_name());
     if std::fs::write(&partial, bytes).is_err() {
@@ -421,21 +448,33 @@ pub fn cache_jar(
     }
     if cached_matches(&dest, &expected) {
         let _ = std::fs::remove_file(&partial);
-        return Ok(dest);
+        return publish_current(cache_root, &expected, dest);
     }
     // A private staging file, never a shared `.partial`. An already-valid
     // destination is left in place: unlinking it opens a window where a
-    // reader sees the pin missing. A destination that is absent is published
+    // reader sees the jar missing. A destination that is absent is published
     // by rename. A rename that loses to another publisher rechecks the
     // destination rather than deleting it.
     if !dest.exists() && std::fs::rename(&partial, &dest).is_ok() {
-        return open_cached_jar(cache_root, &expected);
+        let opened = open_cached_jar(cache_root, &expected)?;
+        return publish_current(cache_root, &expected, opened);
     }
     let _ = std::fs::remove_file(&partial);
     if cached_matches(&dest, &expected) {
-        return Ok(dest);
+        return publish_current(cache_root, &expected, dest);
     }
     Err(JarPinError::Store)
+}
+
+fn publish_current(cache_root: &Path, digest: &str, dest: PathBuf) -> Result<PathBuf, JarPinError> {
+    std::fs::write(cache_root.join(TLC_CURRENT), digest).map_err(|_| JarPinError::Store)?;
+    Ok(dest)
+}
+
+fn read_current_digest(cache_root: &Path) -> Result<String, JarPinError> {
+    let text =
+        std::fs::read_to_string(cache_root.join(TLC_CURRENT)).map_err(|_| JarPinError::Missing)?;
+    require_digest(text.trim()).map_err(|_| JarPinError::Missing)
 }
 
 fn staging_name() -> String {
@@ -451,9 +490,9 @@ fn cached_matches(dest: &Path, expected: &str) -> bool {
 }
 
 /// Return the cached jar only when the cache root is absolute and the jar
-/// bytes hash to the pin. A relative root is refused. It is not rewritten
-/// into an absolute path. A missing pin, a missing file, or a digest mismatch
-/// is not a path a launch may use.
+/// bytes hash to `expected_sha256`. A relative root is refused. It is not
+/// rewritten into an absolute path. A digest that is not 64 lowercase hex
+/// digits, a missing file, or a digest mismatch is not a path a launch may use.
 pub fn open_cached_jar(cache_root: &Path, expected_sha256: &str) -> Result<PathBuf, JarPinError> {
     require_absolute_cache_root(cache_root)?;
     let expected = require_digest(expected_sha256)?;

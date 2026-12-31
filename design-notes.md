@@ -137,6 +137,8 @@ first refusal on its own expired claim for a grace period, because its checkpoin
 is local. Another host takes the item only after that grace, and then the run
 restarts. The inventory's ten-to-twenty-minute lease is the same push as decision 7.
 
+> **SUPERSEDED in part, 2026-12-31, by [design-notes.md](design-notes.md) "TLC jar reference".** The paragraphs below that treat the TLC jar digest as identity, and that say a mismatch against a stored TLC digest fails closed, do not describe the TLC jar. They still describe the JDK archive. The sentence that the owner does not download during a run is unchanged.
+
 **The binary and the TLC runtime are distributed separately.** `cargo install`
 builds from crates.io. `cargo binstall` downloads a prebuilt binary from a GitHub
 release. Neither archive contains a JDK. A crate cannot: crates.io limits an
@@ -188,7 +190,47 @@ separate toolchain and is not part of this install.
 This distribution story is the working baseline. The release workflow does not yet
 upload prebuilt binaries, so `cargo binstall` has no asset until that exists.
 
+### TLC jar reference
+
+The TLC entry names a release and a URL a tool can download. The URL is
+`tlc.asset_url`. `tlc.version` distinguishes that release from an earlier
+finished release and from a later one. It is not an accept or reject input:
+builds of the same release share the version while the bytes behind the URL
+move.
+
+A download is checked against the digest the release reports for that asset
+at the moment of the download. For this release that field is
+`assets[].digest` on the GitHub release named by `tlc.release_api`. The check
+answers "these bytes are what that release currently publishes." It catches a
+corrupt download and a release whose asset and digest do not agree. It does
+not pin last month's bytes, and it is not a second trust root. Both the API
+digest and the checksum table in the release body live on the same release
+and move together when the asset is replaced. There is no sidecar checksum
+file and no signature beside the jar.
+
+A digest frozen in the pin is not read. A launch does not refuse a cached jar
+because it differs from a digest recorded earlier. The cache records which
+jar the last successful store wrote, and a launch opens that jar and checks
+the file still hashes to the digest the store recorded. A result may record
+the hash of the jar that produced it. That hash is an equivalence mark for
+the run, like a timestamp. It is not a fetch key, and a later run must not
+follow a different jar and call the result a reproduction of the earlier one.
+
+The owner still does not download during a run. The install verb is what
+fetches the URL and performs the release-digest check. "Use a current build"
+is advice to the person who runs that verb or edits the URL. It is not a
+runtime lookup of the newest release, and it is not a reason to follow the
+`rolling` tag or a later version when one exists. When 1.8.0 stops moving and
+a later release starts, staying or following is a decision made by editing
+the pin, not by the resolver.
+
+The JDK digest remains a pin. Changing it is a breaking change. A chosen JDK
+build may still be rehosted, with its license notice, when the original URL
+no longer serves those bytes.
+
 ### Not decided
+
+> **SUPERSEDED in part, 2026-12-31, by [design-notes.md](design-notes.md) "TLC jar reference".** The last bullet below is no longer true of the TLC entry. The JDK pin is still the archive this repository records.
 
 - Whether one owner process serves every repository, or each repository has its own.
   Decided: the process runs as the user in the user session. Not decided: how many

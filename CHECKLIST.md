@@ -62,7 +62,7 @@ Parked, not pending. The milestone that needs an item graduates it.
 - [ ] **PT-15** -- Add grace and first refusal, and the merge configuration that must violate the one-claim invariant.
 - [ ] **PT-16** -- Add the slot and the job boolean, and the release configuration that must violate the one-job invariant.
 - [ ] **PT-17** -- Add the small liveness configuration, without weakening the safety actions.
-- [ ] **PT-18** -- Point `toolchain` at the user cache so a machine without the pinned JDK can install it. The owner still does not download during a run.
+- [ ] **PT-18** -- Point `toolchain` at the user cache so a machine without the pinned JDK can install it. The owner still does not download during a run. The TLC download is checked against the digest the release API reports for that asset at download time, not against a digest stored in the pin.
 - [ ] **PT-19** -- Add the delegated cgroup v2 backend. Create, add, and kill through the user service manager when a delegated cgroup is present. Memory and cpuset are applied only when the kernel grants them. Without a delegated cgroup, the process-group backend remains the one that runs.
 - [ ] **PT-20** -- Record a process-group containment by its stable name so a restarted owner can find the group. The ledger path is not chosen. Do not invent one in the process-group backend.
 

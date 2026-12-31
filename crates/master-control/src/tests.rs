@@ -13,7 +13,7 @@ fn pin_states_that_changing_a_digest_is_a_breaking_change() {
     let pin = pin_value();
     let statement = pin["breaking_change"].as_str().expect("breaking_change");
     assert!(
-        statement.contains("Changing a digest is a breaking change"),
+        statement.contains("Changing a JDK digest is a breaking change"),
         "{statement}"
     );
 }
@@ -47,21 +47,22 @@ fn jdk_archive_digest_is_the_hash_of_the_host_zip() {
     let rule = jdk["installed_tree"].as_str().expect("installed_tree");
     assert!(rule.contains("25.0.5.1+2-LTS"));
     assert!(rule.contains("archive digest identifies the zip, not java.exe"));
-    assert!(rule.contains("digest of tla2tools.jar must match the tlc pin"));
     assert!(rule.contains("installer path is not the pin"));
     assert!(rule.contains("PATH is not searched"));
 }
 
 #[test]
-fn tlc_entry_names_release_asset_url_and_digest() {
+fn tlc_entry_names_the_release_and_the_download_url() {
     let tlc = &pin_value()["tlc"];
     assert_eq!(tlc["asset"], "tla2tools.jar");
+    assert_eq!(tlc["version"], "1.8.0");
     assert_eq!(
         tlc["asset_url"],
         "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
     );
     assert_eq!(
-        tlc["sha256"],
-        "649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"
+        tlc["release_api"],
+        "https://api.github.com/repos/tlaplus/tlaplus/releases/tags/v1.8.0"
     );
+    assert!(tlc.get("sha256").is_none(), "a TLC digest is not a pin");
 }

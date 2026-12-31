@@ -223,3 +223,18 @@ under "Queue safety core".
 [Queue.cfg](crates/master-control/spec/Queue.cfg) held. The command printed
 `pass` and exited 0. `Ownership` was not violated. No later queue step was
 added for this run.
+
+## Moved 2026-12-31 -- TLC jar reference
+
+### <a id="pt-21"></a>PT-21 -- Stop treating a stored TLC jar digest as identity. *(completed 2026-12-31 16:42:29 -05:00)*
+
+- [x] **PT-21** -- Stop treating a stored TLC jar digest as identity. The pin
+  names the release, the download URL, and the release API. A launch opens the
+  jar the last successful store recorded and checks that file against the
+  digest that store wrote. A download, when install exists, checks the digest
+  the release reports at that moment.
+
+The decision is [design-notes.md](design-notes.md) under "TLC jar reference".
+The JDK digest remains a pin. The install verb is still [CHECKLIST.md](CHECKLIST.md)
+`PT-18`, and that item now says the TLC download is checked against the
+release digest fetched then.

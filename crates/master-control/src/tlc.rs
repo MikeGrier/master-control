@@ -9,7 +9,8 @@ use crate::launch::{ForegroundRun, HeapGib, LaunchError, ProcessEnd, Request, Sl
 use crate::outcome::{self, Outcome, RunEnd};
 use crate::toolchain::{self, ResolveError};
 
-/// The pin that travels with this binary. Changing a digest is a breaking change.
+/// The pin that travels with this binary. Changing the JDK digest is a
+/// breaking change. The TLC entry names a release and a download URL.
 pub const PIN_TEXT: &str = include_str!("../tlc-toolchain.json");
 
 /// Process exit when `java` produced no exit.

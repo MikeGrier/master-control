@@ -10,7 +10,10 @@ use super::{
 
 const PINNED_BUILD: &str = "25.0.5.1+2-LTS";
 const ARCHIVE_DIGEST: &str = "0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee";
-const JAR_DIGEST: &str = "649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf";
+const TLC_VERSION: &str = "1.8.0";
+const TLC_ASSET_URL: &str =
+    "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar";
+const TLC_RELEASE_API: &str = "https://api.github.com/repos/tlaplus/tlaplus/releases/tags/v1.8.0";
 
 fn temp_root() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -27,11 +30,13 @@ fn jar_at(root: &Path, digest: &str) -> PathBuf {
     root.join(digest).join("tla2tools.jar")
 }
 
-fn pin_for(jar_digest: &str) -> ToolchainPin {
+fn pin() -> ToolchainPin {
     ToolchainPin {
         jdk_build: PINNED_BUILD.to_string(),
         jdk_archive_sha256: ARCHIVE_DIGEST.to_string(),
-        tlc_sha256: jar_digest.to_string(),
+        tlc_version: TLC_VERSION.to_string(),
+        tlc_asset_url: TLC_ASSET_URL.to_string(),
+        tlc_release_api: TLC_RELEASE_API.to_string(),
     }
 }
 
@@ -40,7 +45,7 @@ fn cached_fixture(bytes: &[u8]) -> (PathBuf, ToolchainPin, PathBuf) {
     let digest = sha256_hex(bytes);
     cache_jar(&root, &digest, bytes).expect("cache");
     let java = root.join("java.exe");
-    (root, pin_for(&digest), java)
+    (root, pin(), java)
 }
 
 #[test]
@@ -197,13 +202,13 @@ fn matching_absolute_java_and_cached_jar_resolve() {
     })
     .expect("resolve");
     assert_eq!(resolved.java, java);
-    assert_eq!(resolved.jar, jar_at(&root, &pin.tlc_sha256));
+    assert_eq!(resolved.jar, jar_at(&root, &sha256_hex(b"pinned-jar")));
 }
 
 #[test]
 fn mismatched_jar_digest_is_refused() {
     let (root, pin, java) = cached_fixture(b"pinned-jar");
-    let dest = jar_at(&root, &pin.tlc_sha256);
+    let dest = jar_at(&root, &sha256_hex(b"pinned-jar"));
     std::fs::write(&dest, b"tampered").expect("tamper");
     let err = resolve_reported(&pin, &java, &root, |_| Ok(PINNED_BUILD.to_string()))
         .expect_err("mismatch");
@@ -213,7 +218,7 @@ fn mismatched_jar_digest_is_refused() {
 #[test]
 fn missing_cached_jar_is_not_a_launch_path() {
     let root = temp_root();
-    let pin = pin_for(&sha256_hex(b"absent-jar"));
+    let pin = pin();
     let java = root.join("java.exe");
     let err = resolve_reported(&pin, &java, &root, |_| Ok(PINNED_BUILD.to_string()))
         .expect_err("missing jar");
@@ -234,6 +239,9 @@ fn unpinned_or_broken_pin_file_is_refused() {
         r#"{"jdk":{"build":"25.0.5.1+2-LTS","sha256":null},"tlc":{"sha256":"649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"}}"#,
         r#"{"jdk":{"build":"25.0.5.1+2-LTS","sha256":""},"tlc":{"sha256":"649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"}}"#,
         r#"{"jdk":{"build":"25.0.5.1+2-LTS","sha256":"0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee"}}"#,
+        r#"{"jdk":{"build":"25.0.5.1+2-LTS","sha256":"0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee"},"tlc":{"version":"","asset_url":"https://example.invalid/tla2tools.jar","release_api":"https://example.invalid/release"}}"#,
+        r#"{"jdk":{"build":"25.0.5.1+2-LTS","sha256":"0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee"},"tlc":{"version":"1.8.0","asset_url":"http://example.invalid/tla2tools.jar","release_api":"https://example.invalid/release"}}"#,
+        r#"{"jdk":{"build":"25.0.5.1+2-LTS","sha256":"0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee"},"tlc":{"version":"1.8.0","asset_url":"https://example.invalid/tla2tools.jar","release_api":"https://"}}"#,
         r#"{"jdk":{"build":"25.0.5.1+2-LTS","sha256":"abcd"},"tlc":{"sha256":"649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"}}"#,
         r#"{"jdk":{"build":"","sha256":"0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee"},"tlc":{"sha256":"649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"}}"#,
         r#"{"jdk":{"build":"25.0.5.1+2-LTS","sha256":"0C5F4CBD780990D48727D7B65A7BE042936548938B286587748F1C71415CF8EE"},"tlc":{"sha256":"649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"}}"#,
@@ -260,7 +268,8 @@ fn empty_build_is_a_missing_pin() {
 
 #[test]
 fn a_relative_cache_root_is_refused() {
-    let pin = pin_for(&sha256_hex(b"jar"));
+    let pin = pin();
+    let digest = sha256_hex(b"jar");
     let java = std::env::temp_dir().join("java.exe");
     let cases = [Path::new("cache"), Path::new(""), Path::new(".")];
     for root in cases {
@@ -269,11 +278,11 @@ fn a_relative_cache_root_is_refused() {
         })
         .expect_err("relative root");
         assert_eq!(err, ResolveError::CacheRootNotAbsolute);
-        let err = cache_jar(root, &pin.tlc_sha256, b"jar").expect_err("store");
+        let err = cache_jar(root, &digest, b"jar").expect_err("store");
         assert_eq!(err, JarPinError::CacheRootNotAbsolute);
-        let err = open_cached_jar(root, &pin.tlc_sha256).expect_err("open");
+        let err = open_cached_jar(root, &digest).expect_err("open");
         assert_eq!(err, JarPinError::CacheRootNotAbsolute);
-        assert!(!root.join(&pin.tlc_sha256).exists());
+        assert!(!root.join(&digest).exists());
     }
 }
 
@@ -346,7 +355,77 @@ fn the_checked_in_pin_loads() {
     let pin = load_pin(&path).expect("pin");
     assert_eq!(pin.jdk_build, PINNED_BUILD);
     assert_eq!(pin.jdk_archive_sha256, ARCHIVE_DIGEST);
-    assert_eq!(pin.tlc_sha256, JAR_DIGEST);
+    assert_eq!(pin.tlc_version, TLC_VERSION);
+    assert_eq!(pin.tlc_asset_url, TLC_ASSET_URL);
+    assert_eq!(pin.tlc_release_api, TLC_RELEASE_API);
+}
+
+#[test]
+fn a_later_store_is_the_jar_resolve_opens() {
+    let root = temp_root();
+    let first = b"first-jar";
+    let second = b"second-jar";
+    cache_jar(&root, &sha256_hex(first), first).expect("first");
+    cache_jar(&root, &sha256_hex(second), second).expect("second");
+    let java = root.join("java.exe");
+    let resolved =
+        resolve_reported(&pin(), &java, &root, |_| Ok(PINNED_BUILD.to_string())).expect("resolve");
+    assert_eq!(resolved.jar, jar_at(&root, &sha256_hex(second)));
+    assert_eq!(std::fs::read(&resolved.jar).expect("read"), second);
+}
+
+#[test]
+fn a_digest_left_in_the_pin_text_is_not_a_gate() {
+    let body = format!(
+        r#"{{"jdk":{{"build":"{PINNED_BUILD}","sha256":"{ARCHIVE_DIGEST}"}},"tlc":{{"version":"{TLC_VERSION}","asset_url":"{TLC_ASSET_URL}","release_api":"{TLC_RELEASE_API}","sha256":"649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"}}}}"#
+    );
+    let root = temp_root();
+    let path = root.join("pin.json");
+    std::fs::write(&path, body).expect("write");
+    let loaded = load_pin(&path).expect("leftover digest is not read");
+    assert_eq!(loaded, pin());
+    let bytes = b"current-not-the-leftover";
+    cache_jar(&root, &sha256_hex(bytes), bytes).expect("cache");
+    let java = root.join("java.exe");
+    let resolved =
+        resolve_reported(&loaded, &java, &root, |_| Ok(PINNED_BUILD.to_string())).expect("resolve");
+    assert_eq!(resolved.jar, jar_at(&root, &sha256_hex(bytes)));
+}
+
+#[test]
+fn a_missing_or_corrupt_current_pointer_is_not_a_launch_path() {
+    let root = temp_root();
+    let java = root.join("java.exe");
+    let err = resolve_reported(&pin(), &java, &root, |_| Ok(PINNED_BUILD.to_string()))
+        .expect_err("missing pointer");
+    assert_eq!(err, ResolveError::MissingJar);
+    std::fs::write(root.join("tlc-current"), "not-a-digest").expect("pointer");
+    let err = resolve_reported(&pin(), &java, &root, |_| Ok(PINNED_BUILD.to_string()))
+        .expect_err("corrupt pointer");
+    assert_eq!(err, ResolveError::MissingJar);
+    let named = sha256_hex(b"absent");
+    std::fs::write(root.join("tlc-current"), &named).expect("pointer");
+    let err = resolve_reported(&pin(), &java, &root, |_| Ok(PINNED_BUILD.to_string()))
+        .expect_err("pointer without a file");
+    assert_eq!(err, ResolveError::MissingJar);
+}
+
+#[test]
+fn a_rejected_store_does_not_move_the_current_pointer() {
+    let root = temp_root();
+    let good = b"kept-jar";
+    let digest = sha256_hex(good);
+    cache_jar(&root, &digest, good).expect("cache");
+    let err = cache_jar(&root, &sha256_hex(b"other"), b"rejected").expect_err("mismatch");
+    assert_eq!(err, JarPinError::DigestMismatch);
+    assert_eq!(
+        std::fs::read_to_string(root.join("tlc-current")).expect("pointer"),
+        digest
+    );
+    let java = root.join("java.exe");
+    let resolved =
+        resolve_reported(&pin(), &java, &root, |_| Ok(PINNED_BUILD.to_string())).expect("resolve");
+    assert_eq!(resolved.jar, jar_at(&root, &digest));
 }
 
 #[test]
