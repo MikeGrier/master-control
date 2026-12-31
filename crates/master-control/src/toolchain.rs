@@ -1,5 +1,6 @@
 // Copyright (c) Michael Grier.
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -113,8 +114,14 @@ impl std::error::Error for ResolveError {}
 /// is not 64 lowercase hex digits is not a pin a launch may use.
 pub fn load_pin(path: &Path) -> Result<ToolchainPin, ResolveError> {
     let text = std::fs::read_to_string(path).map_err(|_| ResolveError::MissingPin)?;
+    parse_pin(&text)
+}
+
+/// Read a pin from text. A field that is not there, or a digest that is not
+/// 64 lowercase hex digits, is not a pin a launch may use.
+pub fn parse_pin(text: &str) -> Result<ToolchainPin, ResolveError> {
     let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|_| ResolveError::MissingPin)?;
+        serde_json::from_str(text).map_err(|_| ResolveError::MissingPin)?;
     let jdk_build = value["jdk"]["build"]
         .as_str()
         .unwrap_or("")
@@ -143,7 +150,20 @@ pub fn resolve(
     java: &Path,
     cache_root: &Path,
 ) -> Result<ResolvedToolchain, ResolveError> {
-    resolve_reported(pin, java, cache_root, probe_java)
+    resolve_with_overlay(pin, java, cache_root, &[])
+}
+
+/// Resolve `java` the way [`resolve`] does, and probe it with `env`.
+///
+/// `env` is the child overlay the launch will use. It is not applied to this
+/// process. An empty overlay is [`resolve`].
+pub fn resolve_with_overlay(
+    pin: &ToolchainPin,
+    java: &Path,
+    cache_root: &Path,
+    env: &[(OsString, OsString)],
+) -> Result<ResolvedToolchain, ResolveError> {
+    resolve_reported(pin, java, cache_root, |path| probe_java(path, env))
 }
 
 fn resolve_reported(
@@ -180,9 +200,10 @@ fn map_jar_error(err: JarPinError) -> ResolveError {
     }
 }
 
-fn probe_java(java: &Path) -> Result<String, ResolveError> {
+fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, ResolveError> {
     let mut child = Command::new(java)
         .arg(JAVA_VERSION_ARG)
+        .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

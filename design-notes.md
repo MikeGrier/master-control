@@ -387,3 +387,131 @@ Steps 1 and 2 are the work that remains in the owner. Step 3 exists so a
 failure is known to be the runner before the protocol model is blamed. Step 4
 is the first proof. The queue plan's later steps use the same command and do
 not add a second launcher.
+
+## Outcome vocabulary
+
+TLC's exit is the first classification. The exits the inventory already uses
+are named constants. Changing a value is a breaking change. A run exits with
+the code TLC returned. The runner does not rewrite it.
+
+- Success is `0`. It is the only pass.
+- A usage or toolchain error is `2`.
+- Stopped by a time limit, with no violation, is `3`.
+- A safety violation is `12`.
+
+Any other TLC exit is `other` and is not a pass. Stopped, timed out, and
+could not run are runner endings. They are not rewritten into a TLC exit,
+and they are not a pass.
+
+The names a caller prints are `pass`, `safety-violation`, `usage`,
+`stopped-by-time-limit`, `stopped`, `timed-out`, `could-not-run`, and
+`other`.
+
+## Argument list
+
+One builder owns the flags. The list is two groups, in this order:
+
+1. JVM: `-XX:ActiveProcessorCount` and `-Xmx` from the slot, then `-Xss1g`,
+   then `-XX:+UseParallelGC`.
+2. TLC: `-workers` at the same width, then `-noGenerateSpecTE`, then
+   `-metadir` and its path.
+
+The launcher places `-jar` and the pinned jar between the groups. The
+concatenated list is not an argv. A foreground run is one slot, the whole
+request. It does not schedule. A zero width, a zero heap, and an empty
+metadir are not a request.
+
+## Containment backends
+
+The operations are create, add the process, and kill the tree. A missing
+control is reported. It is not reported as applied.
+
+Windows is a job object. Breakaway stays off. `JOB_OBJECT_LIMIT_BREAKAWAY_OK`
+and `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` are not set, and create fails if a
+read-back shows either. A foreground policy may set
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. That kill is the kernel's, including
+when this process crashes. The flag stays off when the policy does not ask
+for it.
+
+A requested memory cap is applied only when the query returns the same
+`JobMemoryLimit`. A requested CPU pin is `ControlNotChosen`. No pin control
+is selected, so it is not `Applied`.
+
+A name that already exists is not a second job. The handle `CreateJobObjectW`
+returns for that name is closed. A process already in a job that this object
+cannot nest is not added. Add does not report success in that case. Pid 0 is
+refused.
+
+Linux and macOS are a process group. The group id is the first added process.
+Kill is the group, not one process. A non-positive group id is refused,
+because it would signal the calling group. Kill-on-close is drop of the
+owner, not a kernel flag. A crash does not kill the tree. A requested memory
+cap and a requested CPU pin are `Absent`.
+
+A process group does not persist a name, and it cannot be reopened. The
+delegated cgroup backend, and the ledger that would record a process-group
+name, are parked. They are not invented here.
+
+The child's half of add, on Unix, runs after fork and before exec. That is
+what keeps a grandchild out of the parent's group.
+
+## Launch
+
+The launcher starts the pinned `java` inside the containment it created, and
+returns the exit that process produced. A start failure is not an exit.
+
+The program and the jar must be absolute. A relative path is a start failure,
+not a search of `PATH`.
+
+On Windows the process is created suspended. It is assigned to the job before
+its primary thread is resumed. The standard library's suspended-thread handle
+is an unstable feature this toolchain does not enable, so the primary thread
+is found with ToolHelp and resumed. If assignment fails, the process is
+killed and waited for, and it is not resumed. The containment is held until
+the wait returns, so kill-on-close does not replace the exit the child
+produced.
+
+On Unix the child enters its own process group after fork and before exec.
+The parent also calls `setpgid`. If that call loses the race, the group is
+read back and confirmed before add reports success.
+
+Both output streams are copied to the log as bytes arrive, on threads that
+run while the process runs. A log write error does not replace the exit. The
+log's parent directory is created before the process starts.
+
+A foreground run on this host was assigned to a job object and returned the
+child's exit. The process-group kill has not been executed: no Linux host was
+available to run it. The Linux target cross-check compiled.
+
+## Foreground command
+
+`master-control tlc run --spec` is the foreground command. It calls the
+resolver, the launcher, and the outcome vocabulary. It is the owner for one
+run. The background process later calls the same function.
+
+The pin travels with the binary. The command does not search `PATH` for
+`java`. `--java` is the program when it is present. Otherwise the program is
+`JAVA_HOME/bin/java` (`java.exe` on Windows). A relative path is a usage
+refusal, not a search.
+
+The configuration file stem is the run name. The log is
+`.scratch/tlc/<name>.out`. State is `.scratch/tlc/states/<name>`. Two
+configurations of one spec do not share a log or a state directory. The
+scratch root is the nearest ancestor of the spec that contains `.git`. A spec
+outside a repository does not start.
+
+The process working directory is the spec's directory. The spec argument is
+the file name. A configuration in that directory is passed as a file name. A
+configuration outside it is passed as its absolute path. TLC still receives
+`-config`.
+
+Omitted `--workers` is the process's available parallelism, and at least 1.
+Omitted `--heap-gb` is 1. A width of zero or a heap of zero is not a request.
+
+TLC's exit is the process exit. A start that produces no exit is
+`could-not-run` and exit 1. That 1 is not a TLC code. The printed name is
+what says this process never produced that exit. A usage or toolchain
+refusal is exit 2, does not start `java`, and does not create the scratch
+directory. That refusal is not TLC itself exiting 2.
+
+`publish` stays false. This punch-through does not publish the crate.

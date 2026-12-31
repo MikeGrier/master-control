@@ -10,8 +10,18 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish = false
-description = "Placeholder workspace member so the repository can build before real crates land."
+description = "Foreground TLC command. It launches the pinned java and returns TLC's exit."
+
+[[bin]]
+name = "launch-witness"
+path = "src/bin/launch-witness.rs"
 
 [dependencies]
 serde_json = "1.0.158"
 sha2 = "0.11.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

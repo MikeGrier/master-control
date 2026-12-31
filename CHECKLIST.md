@@ -30,37 +30,15 @@ identity.
 
 One crate stops being a placeholder. No second program starts `java`.
 
-- [ ] **PT-5** -- Implement `outcome`. TLC's exit is the first classification.
-  Use named constants, not bare integer literals, for the exits the inventory
-  already uses: success, safety violation, usage or toolchain error, and
-  stopped by a time limit. Stopped, timed out, and could not run are not a
-  pass. Tests cover each exit and reject a mapping that treats any of the
-  last three as a pass.
+- [x] **PT-5** -- Implement `outcome`. TLC's exit is the first classification. -> [completed 2026-12-30](COMPLETED-CHECKLIST.md#pt-5)
 
-- [ ] **PT-6** -- Implement the JVM argument builder in `launch`. One list:
-  `-XX:ActiveProcessorCount` and `-workers` at the slot width, `-Xmx` from the
-  requested heap, `-Xss1g`, `-XX:+UseParallelGC`, `-noGenerateSpecTE`, and
-  `-metadir`. A foreground run has one slot, the whole request. It does not
-  schedule. Tests assert the list from a slot and a heap, and that the two
-  TLC flags are always present.
+- [x] **PT-6** -- Implement the JVM argument builder in `launch`. -> [completed 2026-12-30](COMPLETED-CHECKLIST.md#pt-6)
 
-- [ ] **PT-7** -- Implement the containment backends. The operations are
-  create, add the process, and kill the tree. On Windows the backend is a job
-  object with breakaway off. A foreground run may set `KILL_ON_JOB_CLOSE`,
-  because this process is the owner and is not coming back. On Linux and
-  macOS the backend is a process group that can kill the tree. A missing
-  memory cap or CPU pin is reported, not pretended. Those backends compile.
-  They are not `cfg` stubs.
+- [x] **PT-7** -- Implement the containment backends. -> [completed 2026-12-30](COMPLETED-CHECKLIST.md#pt-7)
 
-- [ ] **PT-8** -- Implement `launch`. Create the containment object, start the
-  pinned `java` inside it, and tee both streams to the log as they arrive.
-  Return TLC's exit unchanged. A non-zero exit is not rewritten into success.
+- [x] **PT-8** -- Launch `java` inside the containment, tee the log, and return TLC's exit unchanged. -> [completed 2026-12-30](COMPLETED-CHECKLIST.md#pt-8)
 
-- [ ] **PT-9** -- Replace the placeholder with `master-control tlc run --spec`.
-  The command calls `toolchain`, `launch`, and `outcome`, and exits with TLC's
-  code. The log is `.scratch/tlc/<name>.out`. State is
-  `.scratch/tlc/states/<config>`. The process runs from the spec's directory.
-  `publish` stays false. This punch-through does not publish the crate.
+- [x] **PT-9** -- Replace the placeholder with `master-control tlc run --spec`. -> [completed 2026-12-30](COMPLETED-CHECKLIST.md#pt-9)
 
 ## M3 -- First proofs
 
@@ -96,6 +74,8 @@ Parked, not pending. The milestone that needs an item graduates it.
 - [ ] **PT-16** -- Add the slot and the job boolean, and the release configuration that must violate the one-job invariant.
 - [ ] **PT-17** -- Add the small liveness configuration, without weakening the safety actions.
 - [ ] **PT-18** -- Point `toolchain` at the user cache so a machine without the pinned JDK can install it. The owner still does not download during a run.
+- [ ] **PT-19** -- Add the delegated cgroup v2 backend. Create, add, and kill through the user service manager when a delegated cgroup is present. Memory and cpuset are applied only when the kernel grants them. Without a delegated cgroup, the process-group backend remains the one that runs.
+- [ ] **PT-20** -- Record a process-group containment by its stable name so a restarted owner can find the group. The ledger path is not chosen. Do not invent one in the process-group backend.
 
 Not queued here, on purpose: MCP, the TUI, the local socket, the git queue
 implementation, and keep-alive. Those are a later plan. Proving the launch

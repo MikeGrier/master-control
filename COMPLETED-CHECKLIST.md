@@ -63,3 +63,105 @@ or the closing parenthesis. The VM line keeps `, mixed mode, sharing` in the
 same parentheses; that suffix is not part of the build id. Both lines must
 report the same token. The archive digest is required to be present and is
 not compared to `java.exe`. A relative `java` is refused without probing.
+
+## Moved 2026-12-30 -- Outcome vocabulary
+
+### <a id="pt-5"></a>PT-5 -- Implement `outcome`. TLC's exit is the first classification. *(completed 2026-12-30 21:42:18 -05:00)*
+
+- [x] **PT-5** -- Implement `outcome`. TLC's exit is the first classification.
+  Use named constants, not bare integer literals, for the exits the inventory
+  already uses: success, safety violation, usage or toolchain error, and
+  stopped by a time limit. Stopped, timed out, and could not run are not a
+  pass. Tests cover each exit and reject a mapping that treats any of the
+  last three as a pass.
+
+The named exits are success `0`, usage or toolchain error `2`, stopped by a
+time limit `3`, and safety violation `12`. Any other TLC exit is `other`.
+Stopped, timed out, and could not run are runner endings. They are not
+rewritten into a TLC exit, and they are not a pass.
+
+## Moved 2026-12-30 -- JVM argument list
+
+### <a id="pt-6"></a>PT-6 -- Implement the JVM argument builder in `launch`. *(completed 2026-12-30 21:45:55 -05:00)*
+
+- [x] **PT-6** -- Implement the JVM argument builder in `launch`. One list:
+  `-XX:ActiveProcessorCount` and `-workers` at the slot width, `-Xmx` from the
+  requested heap, `-Xss1g`, `-XX:+UseParallelGC`, `-noGenerateSpecTE`, and
+  `-metadir`. A foreground run has one slot, the whole request. It does not
+  schedule. Tests assert the list from a slot and a heap, and that the two
+  TLC flags are always present.
+
+The list is two groups. JVM flags come first. TLC flags follow. The launcher
+places `-jar` and the pinned jar between the groups. A foreground run is one
+`ForegroundRun`: one slot, one `-workers`, no schedule. A zero width, a zero
+heap, and an empty metadir are refused. Only success is a pass.
+
+## Moved 2026-12-30 -- Containment backends
+
+### <a id="pt-7"></a>PT-7 -- Implement the containment backends. *(completed 2026-12-30 22:04:50 -05:00)*
+
+- [x] **PT-7** -- Implement the containment backends. The operations are
+  create, add the process, and kill the tree. On Windows the backend is a job
+  object with breakaway off. A foreground run may set `KILL_ON_JOB_CLOSE`,
+  because this process is the owner and is not coming back. On Linux and
+  macOS the backend is a process group that can kill the tree. A missing
+  memory cap or CPU pin is reported, not pretended. Those backends compile.
+  They are not `cfg` stubs.
+
+Windows is a job object. Breakaway stays off, and create fails if a read-back
+shows a breakaway bit. A requested memory cap is applied only when the query
+returns the same limit. A requested CPU pin is `ControlNotChosen`. A taken
+name is not a second job. A process already in a job that this object cannot
+nest is not added.
+
+Linux and macOS are a process group that can kill the tree. A requested memory
+cap and CPU pin are `Absent`. Kill-on-close is drop of the owner, not a kernel
+flag. The delegated cgroup backend and the process-group ledger are parked in
+[CHECKLIST.md](CHECKLIST.md) `PT-19` and `PT-20`. The decision is
+[design-notes.md](design-notes.md) under "Containment backends".
+
+## Moved 2026-12-30 -- Launch
+
+### <a id="pt-8"></a>PT-8 -- Launch `java` inside the containment, tee the log, and return TLC's exit unchanged. *(completed 2026-12-30 22:30:14 -05:00)*
+
+- [x] **PT-8** -- Implement `launch`. Create the containment object, start the
+  pinned `java` inside it, and tee both streams to the log as they arrive.
+  Return TLC's exit unchanged. A non-zero exit is not rewritten into success.
+
+The program and the jar must be absolute. On Windows the process is created
+suspended and assigned to the job before its primary thread is resumed. The
+standard library's suspended-thread handle is an unstable feature this
+toolchain does not enable, so the primary thread is found with ToolHelp. If
+assignment fails, the process is killed and waited for, and it is not resumed.
+The containment is held until the wait returns.
+
+On Unix the child enters its own process group after fork and before exec.
+Both streams are copied to the log as bytes arrive. A log write error does
+not replace the exit. A start failure is not an exit.
+
+A foreground run on this host was assigned to a job object and returned the
+child's exit. The process-group kill has not been executed: no Linux host was
+available to run it. The Linux target cross-check compiled. The decision is
+[design-notes.md](design-notes.md) under "Launch".
+
+## Moved 2026-12-30 -- Foreground command
+
+### <a id="pt-9"></a>PT-9 -- Replace the placeholder with `master-control tlc run --spec`. *(completed 2026-12-30 22:50:44 -05:00)*
+
+- [x] **PT-9** -- Replace the placeholder with `master-control tlc run --spec`.
+  The command calls `toolchain`, `launch`, and `outcome`, and exits with TLC's
+  code. The log is `.scratch/tlc/<name>.out`. State is
+  `.scratch/tlc/states/<config>`. The process runs from the spec's directory.
+  `publish` stays false. This punch-through does not publish the crate.
+
+The configuration file stem is the run name, so two configurations of one
+spec do not share a log or a state directory. `--java` is the program when it
+is present. Otherwise the program is `JAVA_HOME/bin/java` (`java.exe` on
+Windows). `PATH` is not searched. Omitted `--workers` is the process's
+available parallelism, and at least 1. Omitted `--heap-gb` is 1.
+
+TLC's exit is the process exit. A start that produces no exit is
+`could-not-run` and exit 1. That 1 is not a TLC code. A usage or toolchain
+refusal is exit 2, does not start `java`, and does not create the scratch
+directory. That refusal is not TLC itself exiting 2. The decision is
+[design-notes.md](design-notes.md) under "Foreground command".
