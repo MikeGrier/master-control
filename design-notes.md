@@ -253,6 +253,13 @@ no longer serves those bytes.
 
 ## Plan: a TLA+ model of the queue
 
+> **SUPERSEDED in part, 2026-12-31, by "Work past its lease".** Three parts of
+> this plan no longer hold: check 2, where ownership is compared with the remote
+> at this moment; check 4, where an item has at most one live job across all
+> hosts; and step 2 of the order of work, where a lost renewal is a lost claim.
+> The one-job invariant that `Queue-release.cfg` must violate is one live job
+> per slot.
+
 > **SUPERSEDED in part, 2026-12-30, by "Queue safety core".** The sentence
 > below that no spec is written yet is no longer true of step 1. The rest of
 > this plan is the plan for the later steps.
@@ -666,3 +673,57 @@ Release waits while the handler holds the word, then exchanges that word for fre
 A Windows process is resumed only after it is in the job, and only when the reservation is not already claimed. A stop claimed before assignment has terminated an empty job. Assignment can still succeed. The resume is refused, and the job the process is now in is killed.
 
 The Java probe reads the claim before it releases the reservation. A claimed stop is cancellation. The version child's status and the captured text do not start TLC. The containment object is dropped before the reservation, so a signal after the reservation is gone has the previous disposition and the tree is already dead.
+
+## Work past its lease
+
+A lease expires when its holder cannot renew it: the network or the remote is
+down, a credential has expired, or the owner died while its `java` kept
+running. The holder cannot tell whether another host has since taken the item.
+
+Expiry does not cancel the work. Checking an item is idempotent, so running it
+on two hosts duplicates the use of resources and nothing else. This rests on
+that property. Work that is not idempotent must not continue past its lease,
+and this queue does not carry such work.
+
+A lease is therefore a claim on priority, not permission to run. What a host
+does with its own resources is policy, and the user of that machine configures
+it. What the branch accepts is protocol. It is the same for every host, and no
+setting changes it.
+
+Protocol:
+
+- At most one claim on an item is live. Another host takes an expired claim
+  only after the grace period. Every push is a fast-forward.
+- A claim that still names the host can be renewed, whether or not it has
+  expired.
+- An item has at most one result, and the first one accepted wins. A host may
+  deliver a result after another host has taken the item. That push removes the
+  claim, whoever holds it.
+- A host's belief that it owns an item is a statement about its last fetch, not
+  about the remote at this moment.
+- Two hosts may have a live job for one item. Two live jobs on one host never
+  share a slot.
+
+Policy, with its default:
+
+| Choice | Default |
+|---|---|
+| A running job whose lease has expired | Keeps running, at a reduced scheduler priority |
+| A job claimed but not started before its lease expired | Starts only in idle time |
+| A job whose item another host has taken | Keeps running as expired work, and delivers its result if it is first |
+| Use of idle time | Whenever possible |
+| Power use, SSD wear, and waking the machine | No limit |
+
+The model leaves each policy choice free, so its safety does not depend on
+which policy a host uses. The settings, where they are stored, and what idle
+means are not designed. They are queued in [CHECKLIST.md](CHECKLIST.md) with
+the background owner.
+
+Two facts limit what a policy can promise:
+
+- On Linux an unprivileged process can lower its priority but normally cannot
+  raise it again. A job whose lease is renewed can stay at the reduced priority
+  until it ends. The owner reports that. It does not claim that the priority
+  was restored.
+- A lower priority yields CPU time, not memory. The job's heap stays allocated,
+  so the job keeps its slot. Only ending the job frees the memory.
