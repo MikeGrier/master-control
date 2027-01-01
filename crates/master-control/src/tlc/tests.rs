@@ -24,6 +24,13 @@ fn a_missing_verb_is_usage_and_does_not_exit_zero() {
 }
 
 #[test]
+fn a_missing_jar_message_names_the_install_command() {
+    let outcome = super::resolve_usage(crate::toolchain::ResolveError::MissingJar);
+    assert_eq!(outcome.exit_code, outcome::exits::USAGE);
+    assert!(outcome.message.contains("master-control toolchain install"));
+}
+
+#[test]
 fn a_missing_spec_is_usage() {
     let outcome = refuse(&["tlc", "run"]);
     assert_eq!(outcome.exit_code, outcome::exits::USAGE);

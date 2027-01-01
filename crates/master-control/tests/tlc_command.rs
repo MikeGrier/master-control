@@ -46,7 +46,7 @@ impl Fixture {
         let digest = sha256_hex(bytes);
         toolchain::cache_jar(&cache, &digest, bytes).expect("cache");
         let pin = format!(
-            r#"{{"jdk":{{"build":"{BUILD}","sha256":"{JDK_DIGEST}"}},"tlc":{{"version":"1.8.0","asset_url":"https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar","release_api":"https://api.github.com/repos/tlaplus/tlaplus/releases/tags/v1.8.0"}}}}"#
+            r#"{{"jdk":{{"build":"{BUILD}","sha256":"{JDK_DIGEST}"}},"tlc":{{"version":"1.8.0","asset":"tla2tools.jar","asset_url":"https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar","release_api":"https://api.github.com/repos/tlaplus/tlaplus/releases/tags/v1.8.0"}}}}"#
         );
         Self {
             root,

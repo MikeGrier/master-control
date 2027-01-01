@@ -11,6 +11,7 @@ use super::{
 const PINNED_BUILD: &str = "25.0.5.1+2-LTS";
 const ARCHIVE_DIGEST: &str = "0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee";
 const TLC_VERSION: &str = "1.8.0";
+const TLC_ASSET: &str = "tla2tools.jar";
 const TLC_ASSET_URL: &str =
     "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar";
 const TLC_RELEASE_API: &str = "https://api.github.com/repos/tlaplus/tlaplus/releases/tags/v1.8.0";
@@ -35,6 +36,7 @@ fn pin() -> ToolchainPin {
         jdk_build: PINNED_BUILD.to_string(),
         jdk_archive_sha256: ARCHIVE_DIGEST.to_string(),
         tlc_version: TLC_VERSION.to_string(),
+        tlc_asset: TLC_ASSET.to_string(),
         tlc_asset_url: TLC_ASSET_URL.to_string(),
         tlc_release_api: TLC_RELEASE_API.to_string(),
     }
@@ -356,6 +358,7 @@ fn the_checked_in_pin_loads() {
     assert_eq!(pin.jdk_build, PINNED_BUILD);
     assert_eq!(pin.jdk_archive_sha256, ARCHIVE_DIGEST);
     assert_eq!(pin.tlc_version, TLC_VERSION);
+    assert_eq!(pin.tlc_asset, TLC_ASSET);
     assert_eq!(pin.tlc_asset_url, TLC_ASSET_URL);
     assert_eq!(pin.tlc_release_api, TLC_RELEASE_API);
 }
@@ -377,7 +380,7 @@ fn a_later_store_is_the_jar_resolve_opens() {
 #[test]
 fn a_digest_left_in_the_pin_text_is_not_a_gate() {
     let body = format!(
-        r#"{{"jdk":{{"build":"{PINNED_BUILD}","sha256":"{ARCHIVE_DIGEST}"}},"tlc":{{"version":"{TLC_VERSION}","asset_url":"{TLC_ASSET_URL}","release_api":"{TLC_RELEASE_API}","sha256":"649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"}}}}"#
+        r#"{{"jdk":{{"build":"{PINNED_BUILD}","sha256":"{ARCHIVE_DIGEST}"}},"tlc":{{"version":"{TLC_VERSION}","asset":"{TLC_ASSET}","asset_url":"{TLC_ASSET_URL}","release_api":"{TLC_RELEASE_API}","sha256":"649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"}}}}"#
     );
     let root = temp_root();
     let path = root.join("pin.json");

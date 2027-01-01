@@ -238,3 +238,98 @@ The decision is [design-notes.md](design-notes.md) under "TLC jar reference".
 The JDK digest remains a pin. The install verb is still [CHECKLIST.md](CHECKLIST.md)
 `PT-18`, and that item now says the TLC download is checked against the
 release digest fetched then.
+
+## Moved 2026-12-31 -- Install design
+
+### <a id="pt-181"></a>PT-18.1 -- Record the install design. *(completed 2026-12-31 23:23:39 -05:00)*
+
+- [x] **PT-18.1** -- Record the install design in
+  [design-notes.md](design-notes.md), under a new "Toolchain install" heading.
+  It settles these points, and the later items follow it:
+  - The HTTPS client. Recommended: a small blocking client with a Rust TLS
+    stack, so a install needs no system library and no async runtime. State
+    how it finds root certificates and whether it honors a proxy.
+  - Redirects. The pinned URLs redirect. Every hop must be `https`, and the
+    number of hops is bounded.
+  - Limits: a connect timeout, a stall timeout, and a maximum size for each
+    kind of download.
+  - The GitHub API limits anonymous callers by address, and CI runners share
+    addresses. An optional `GITHUB_TOKEN` is sent to the API host only, is
+    never forwarded across a redirect, and is never printed. It is not the
+    owner's git credential.
+  - Exit codes for the verb: success is 0, bad arguments are 2, and a failed
+    fetch, check, or store is 1.
+
+The decision is [design-notes.md](design-notes.md) under "Toolchain install".
+The item recommended an HTTPS library. The decision is to run the system's
+`curl` and `tar` instead, because the command runs rarely and a library would
+add a TLS stack and a C compiler to every build. Both approaches were tried,
+and `curl` met the rules. The items after this one were cut to match.
+
+## Moved 2027-01-01 -- Curl download primitive
+
+### <a id="pt-182"></a>PT-18.2 -- Add the curl download primitive. *(completed 2027-01-01 13:49:42 -05:00)*
+
+- [x] **PT-18.2** -- Run `curl` as "Toolchain install" in
+  [design-notes.md](design-notes.md) says: fetch a URL to a staging file, return
+  its SHA-256, and remove the file on failure. Tests use a stand-in program and
+  cover the arguments, a failure exit, a missing program, and a token that is
+  not in the arguments.
+
+The library reserves a new destination, starts the system `curl`, gives it the
+HTTPS, redirect, time, speed, and size limits, streams an optional authorization
+header through its configuration input, and hashes the completed file without
+reading it all into memory. It never replaces an existing destination, and it
+removes the staged file on every failure after reservation.
+
+## Moved 2027-01-01 -- TLC jar install
+
+### <a id="pt-183"></a>PT-18.3 -- Install the current TLC jar. *(completed 2027-01-01 14:05:55 -05:00)*
+
+- [x] **PT-18.3** -- Install the jar. Read the release from `tlc.release_api`,
+  find the asset whose name and URL are the pin's, and take its digest. Refuse
+  a missing asset or a malformed digest. Download the jar unless the cache
+  already holds that digest, then store it with the existing `cache_jar`. A
+  cache that holds the jar but no `tlc-current` record gets the record. Tests
+  cover these, one re-read after a mismatch, and a failure that leaves the
+  previous jar usable. After each success `resolve` must accept the cache.
+
+The token-bearing release request does not follow redirects; the jar request
+does, with the bounded curl settings. A digest mismatch reads the release and
+jar once more before failing. The installer removes its own staging files left
+more than a day ago and leaves every prior usable jar and current pointer in
+place on failure.
+
+## Moved 2027-01-01 -- Toolchain install command
+
+### <a id="pt-184"></a>PT-18.4 -- Add the toolchain install command. *(completed 2027-01-01 14:17:00 -05:00)*
+
+- [x] **PT-18.4** -- Add `master-control toolchain install`. Move verb dispatch
+  out of `tlc`. Print the release, the jar digest, and whether it was
+  downloaded or already present. When `tlc run` finds no usable jar, its
+  message names this command.
+
+The top-level dispatcher keeps TLC outcomes unchanged and translates install
+results into one common output value. The binary has one output site. Invalid
+verbs and pins exit 2; install failures exit 1; a success names the TLC release,
+asset, digest and whether the jar was downloaded or already present.
+
+## Moved 2027-01-01 -- Acquire the TLC jar
+
+### <a id="pt-185"></a>PT-18.5 -- Gate the install and the three TLC configurations. *(completed 2027-01-01 14:27:47 -05:00)*
+
+- [x] **PT-18.5** -- Gate: on the Windows host, run `toolchain install` against
+  the real user cache, then run `Witness.cfg`, `Witness-violate.cfg`, and
+  `Queue.cfg` with `tlc run`. Nothing in the cache may be written by hand. The
+  first and last must exit 0, and the second must exit 12. Run the install
+  again and confirm that it does not download.
+
+The user cache began with an old jar and no `tlc-current` record. The first
+install downloaded the release's current jar, published its digest, and exited
+0. The second install reported the jar already present and downloaded nothing.
+`Witness.cfg` and `Queue.cfg` passed with exit 0;
+`Witness-violate.cfg` reported `StillBelow` violated and exited 12.
+
+The install design, download primitive, jar installer, and command are recorded
+at [PT-18.1](#pt-181), [PT-18.2](#pt-182), [PT-18.3](#pt-183), and
+[PT-18.4](#pt-184).

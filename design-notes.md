@@ -727,3 +727,58 @@ Two facts limit what a policy can promise:
   was restored.
 - A lower priority yields CPU time, not memory. The job's heap stays allocated,
   so the job keeps its slot. Only ending the job frees the memory.
+
+## Toolchain install
+
+`master-control toolchain install` downloads the pinned toolchain into the user
+cache. It is a foreground command that a person or a CI job runs. The owner
+never runs it, and no run downloads anything.
+
+It runs rarely, and fetching a file is not a problem this project needs to
+solve. The command runs the system's `curl` to download and the system's `tar`
+to unpack. `tar` on Windows and macOS reads a zip as well as a tar.gz. What this
+project owns is which files are fetched and whether they are the right ones.
+
+- On Windows both programs are run from the system directory by full path,
+  because other tools put their own copies on `PATH`. Elsewhere they are found
+  on `PATH`. A missing program is a failure that names it.
+- `curl` is run with `-q`, so a user's `.curlrc` cannot turn off the certificate
+  check. It is limited to `https`, including across redirects, to 5 redirects,
+  and to a maximum file size. It gives up on a connection that does not open or
+  that stalls. Proxies are whatever `curl` supports.
+- A download goes to a uniquely named file in the cache root. This command
+  computes its SHA-256, and only a match is moved into place. The jar is
+  compared with the digest the release reports, and the JDK archive with the
+  digest in the pin. `tar` only sees an archive that has matched.
+- Upstream replaces the jar in place, so its digest and its bytes can disagree
+  for a moment. On a mismatch both are read once more. Nothing else is retried.
+- A failure leaves what was usable before still usable.
+
+GitHub limits anonymous API requests by address, and CI runners share
+addresses. When `GITHUB_TOKEN` is set, it is sent with the release request to
+`api.github.com` and nowhere else. It is passed to `curl` on standard input, so
+it is not on a command line. That request does not follow redirects. This does
+not change the rule that the owner never receives a token: the install is not
+the owner, and the token is not used for git.
+
+The command exits 0 when everything is in the cache and was checked, 1 when a
+fetch, a check, or a store failed, and 2 when the arguments or the pin were
+refused.
+
+An HTTPS library was the alternative. It adds a TLS stack and a C compiler to
+every build for something that happens a few times a year, and the C code stops
+the Linux cross-check on a Windows host.
+
+### Toolchain install command
+
+`master-control toolchain install` takes no flags. It reads the embedded pin,
+uses the user cache, and sends `GITHUB_TOKEN` only to the release metadata
+request. Standard output names the TLC release, asset and digest, followed by
+`downloaded` or `already present`. It exits 0 on success. A bad verb or pin is
+usage and exits 2. A fetch, check, or store failure exits 1 and is reported on
+standard error.
+
+This first verb installs the jar. The JDK install is a later item. A
+`tlc run` that cannot resolve the jar tells the caller to run this command.
+All command formatting stays in the top-level dispatcher so the binary has one
+stdout/stderr site.

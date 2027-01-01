@@ -90,6 +90,7 @@ pub struct ToolchainPin {
     pub jdk_build: String,
     pub jdk_archive_sha256: String,
     pub tlc_version: String,
+    pub tlc_asset: String,
     pub tlc_asset_url: String,
     pub tlc_release_api: String,
 }
@@ -135,7 +136,7 @@ pub fn load_pin(path: &Path) -> Result<ToolchainPin, ResolveError> {
 }
 
 /// Read a pin from text. A missing JDK field, a JDK digest that is not 64
-/// lowercase hex digits, an empty TLC version, or a TLC URL that is not
+/// lowercase hex digits, an empty TLC version or asset, or a TLC URL that is not
 /// `https` is not a pin a launch may use. A TLC digest in the text is not
 /// read.
 pub fn parse_pin(text: &str) -> Result<ToolchainPin, ResolveError> {
@@ -149,11 +150,13 @@ pub fn parse_pin(text: &str) -> Result<ToolchainPin, ResolveError> {
     let jdk_archive_sha256 = value["jdk"]["sha256"].as_str().unwrap_or("");
     let tlc = &value["tlc"];
     let tlc_version = tlc["version"].as_str().unwrap_or("").trim().to_string();
+    let tlc_asset = tlc["asset"].as_str().unwrap_or("").trim().to_string();
     let tlc_asset_url = tlc["asset_url"].as_str().unwrap_or("").trim().to_string();
     let tlc_release_api = tlc["release_api"].as_str().unwrap_or("").trim().to_string();
     if jdk_build.is_empty()
         || require_digest(jdk_archive_sha256).is_err()
         || tlc_version.is_empty()
+        || tlc_asset.is_empty()
         || !is_https_url(&tlc_asset_url)
         || !is_https_url(&tlc_release_api)
     {
@@ -163,6 +166,7 @@ pub fn parse_pin(text: &str) -> Result<ToolchainPin, ResolveError> {
         jdk_build,
         jdk_archive_sha256: jdk_archive_sha256.to_string(),
         tlc_version,
+        tlc_asset,
         tlc_asset_url,
         tlc_release_api,
     })
@@ -201,7 +205,7 @@ pub fn resolve_with_overlay(
     resolve_reported(pin, java, cache_root, |path| probe_java(path, env))
 }
 
-fn resolve_reported(
+pub(crate) fn resolve_reported(
     pin: &ToolchainPin,
     java: &Path,
     cache_root: &Path,
@@ -210,6 +214,7 @@ fn resolve_reported(
     if pin.jdk_build.is_empty()
         || require_digest(&pin.jdk_archive_sha256).is_err()
         || pin.tlc_version.is_empty()
+        || pin.tlc_asset.is_empty()
         || !is_https_url(&pin.tlc_asset_url)
         || !is_https_url(&pin.tlc_release_api)
     {
@@ -566,7 +571,7 @@ fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

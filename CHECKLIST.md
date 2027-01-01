@@ -17,102 +17,32 @@ the launch path. Such an item is not checked on unit tests alone.
 An `ODI` item is an open decision. It is finished when the decision is in
 [design-notes.md](design-notes.md), and the items after it may then start.
 
-## M5 -- Acquire the jar
-
-A launch opens the jar named by the cache's `tlc-current` record. This
-milestone adds the command that downloads the jar and writes that record. It
-ends with TLC running from a cache that only the command has touched.
-
-- [ ] **PT-18.1** -- Record the install design in
-  [design-notes.md](design-notes.md), under a new "Toolchain install" heading.
-  It settles these points, and the later items follow it:
-  - The HTTPS client. Recommended: a small blocking client with a Rust TLS
-    stack, so a install needs no system library and no async runtime. State
-    how it finds root certificates and whether it honors a proxy.
-  - Redirects. The pinned URLs redirect. Every hop must be `https`, and the
-    number of hops is bounded.
-  - Limits: a connect timeout, a stall timeout, and a maximum size for each
-    kind of download.
-  - The GitHub API limits anonymous callers by address, and CI runners share
-    addresses. An optional `GITHUB_TOKEN` is sent to the API host only, is
-    never forwarded across a redirect, and is never printed. It is not the
-    owner's git credential.
-  - Exit codes for the verb: success is 0, bad arguments are 2, and a failed
-    fetch, check, or store is 1.
-
-- [ ] **PT-18.2** -- Implement the download behind a trait, with the HTTPS
-  client as its one real implementation. It streams to a staging file, hashes
-  as it writes, and enforces the limits from PT-18.1. A failed or partial
-  download leaves no staging file. Tests use a fake and cover success, a
-  truncated body, an oversized body, a stall, an error status, a rate-limit
-  status reported as such, a redirect to `http`, and too many redirects.
-
-- [ ] **PT-18.3** -- Read the release metadata from `tlc.release_api`. Select
-  the asset whose name is `tlc.asset` and whose download URL is exactly
-  `tlc.asset_url`, and take its `digest` field. Refuse a missing asset, a
-  duplicate asset, a URL that is not the pin's, a missing digest, and a digest
-  that is not `sha256:` and 64 lowercase hex digits. Tests use captured JSON.
-
-- [ ] **PT-18.4** -- Implement the jar install from PT-18.2, PT-18.3, and the
-  existing `cache_jar`.
-  - When the cache already holds the reported digest, do not download. Write
-    the `tlc-current` record if it is missing or names another jar.
-  - Upstream replaces this asset in place, so the metadata and the bytes can
-    disagree for a moment. On a mismatch, read both again once, then fail.
-  - A failure leaves the previous jar and the previous record usable.
-  - Tests cover each case above, two installs at once, and a cache directory
-    that holds a jar but no record, which is what an older build left behind.
-    After each success, `resolve` must accept the cache.
-
-- [ ] **PT-18.5** -- Add `master-control toolchain install`. Move verb dispatch
-  out of `tlc` so each verb parses its own arguments, and keep output on one
-  sink. Print the release, the jar digest, and whether it was downloaded or
-  already present. When `tlc run` finds no usable jar, its message names this
-  command. Until PT-18.10 the verb says plainly that it installs only the jar.
-  Record the verb in [design-notes.md](design-notes.md).
-
-- [ ] **PT-18.6** -- Gate: on the Windows host, run `toolchain install` against
-  the real user cache, then run `Witness.cfg`, `Witness-violate.cfg`, and
-  `Queue.cfg` with `tlc run`. Nothing in the cache may be written by hand. The
-  first and last must exit 0, and the second must exit 12. Run the install
-  again and confirm that it does not download.
-
 ## M6 -- Acquire the JDK
 
 After this milestone a machine with no Java can run TLC.
 
-- [ ] **PT-18.7** -- Give the pin one Microsoft OpenJDK entry per target:
+- [ ] **PT-18.6** -- Give the pin one Microsoft OpenJDK entry per target:
   Windows, Linux, and macOS, each on x64 and AArch64. Each entry has the
-  archive URL, the archive kind, the SHA-256, the reported build, and the path
-  of `java` inside the archive. Download and hash each archive, and compare it
-  with the vendor's checksum file, before writing its digest. A host with no
-  entry is refused by name. Parsing the pin refuses a missing field and a
-  duplicate target.
+  archive URL, the SHA-256, the reported build, and the path of `java` inside
+  the archive. Compare each downloaded archive with the vendor's checksum file
+  before writing its digest. A host with no entry is refused by name.
 
-- [ ] **PT-18.8** -- Unpack zip and tar.gz into a staging directory. Refuse an
-  absolute path, a parent component, a link that leaves the directory, a
-  device entry, and an archive past a size or entry limit. Keep the executable
-  bit on Unix. Tests build small archives for each refusal and for a good
-  archive of each kind.
+- [ ] **PT-18.7** -- Install the JDK: download it, check its digest, unpack it
+  with `tar` into a staging directory, check that its `java` reports the pinned
+  build, and rename the directory to the archive digest. An existing directory
+  of that name is reused. Tests cover a wrong digest, a failed unpack, a wrong
+  build, and a second install.
 
-- [ ] **PT-18.9** -- Install the JDK: download, check the archive digest, unpack,
-  probe the staged `java` for the pinned build, then publish by renaming to a
-  directory named by the archive digest. A published directory is complete by
-  construction. An existing one is reused after its build is probed. Two
-  installs at once both succeed. On Windows the rename is retried for a bounded
-  time, because a scanner can hold a new file open. Staging left by a killed
-  install does not block the next one.
-
-- [ ] **PT-18.10** -- Make `toolchain install` install both, and choose `java` in
+- [ ] **PT-18.8** -- Make `toolchain install` install both, and choose `java` in
   this order: `--java`, then the installed JDK, then `JAVA_HOME`. An unrelated
   `JAVA_HOME` then cannot break a machine that has run the install. Every
   choice must still report the pinned build, and `PATH` is still not searched.
   Supersede the matching paragraph of "Foreground command" in
   [design-notes.md](design-notes.md).
 
-- [ ] **PT-18.11** -- Gate: on the Windows host, with `JAVA_HOME` unset and an
+- [ ] **PT-18.9** -- Gate: on the Windows host, with `JAVA_HOME` unset and an
   empty cache, run `toolchain install` and then the three configurations. The
-  outcomes are those of PT-18.6, and the log must show the installed JDK.
+  outcomes are those of PT-18.5, and the log must show the installed JDK.
 
 ## M7 -- Check every configuration, in CI
 

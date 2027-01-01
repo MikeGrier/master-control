@@ -452,7 +452,13 @@ fn launch_usage(error: LaunchError) -> CommandOutcome {
 }
 
 fn resolve_usage(error: ResolveError) -> CommandOutcome {
-    CommandOutcome::usage(error.to_string())
+    let message = match error {
+        ResolveError::MissingJar => {
+            "tla2tools.jar is not in the cache; run master-control toolchain install".to_string()
+        }
+        other => other.to_string(),
+    };
+    CommandOutcome::usage(message)
 }
 
 #[cfg(test)]
