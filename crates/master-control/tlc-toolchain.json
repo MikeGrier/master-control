@@ -1,0 +1,20 @@
+{
+  "copyright": "Copyright (c) Michael Grier.",
+  "breaking_change": "Changing a JDK digest is a breaking change. That digest is the identity of the pinned archive. A new JDK digest is a new release of this tool. The TLC entry names a release and a download URL. It does not pin a jar digest.",
+  "jdk": {
+    "vendor": "Microsoft Build of OpenJDK",
+    "build": "25.0.5.1+2-LTS",
+    "target": "x86_64-pc-windows-msvc",
+    "archive": "zip",
+    "archive_url": "https://aka.ms/download-jdk/microsoft-jdk-25.0.5.1-1-windows-x64.zip",
+    "sha256": "0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee",
+    "installed_tree": "An installed tree may be used only when java reports build 25.0.5.1+2-LTS. The archive digest identifies the zip, not java.exe. The installer path is not the pin. PATH is not searched."
+  },
+  "tlc": {
+    "asset": "tla2tools.jar",
+    "version": "1.8.0",
+    "asset_url": "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar",
+    "release_api": "https://api.github.com/repos/tlaplus/tlaplus/releases/tags/v1.8.0",
+    "check": "A download is accepted when its bytes match the digest the release API reports for this asset at download time. A digest stored here is not a launch gate and is not read."
+  }
+}
