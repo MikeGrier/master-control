@@ -9,7 +9,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish = false
+publish = true
 description = "Foreground TLC command. It launches the pinned java and returns TLC's exit."
 
 [[bin]]
