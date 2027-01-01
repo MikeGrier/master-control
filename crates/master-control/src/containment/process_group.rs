@@ -374,16 +374,40 @@ fn claim_published(word: u64) {
     let _ = SLOT.compare_exchange(busy, restored, Ordering::AcqRel, Ordering::Acquire);
 }
 
+/// Kill the group this reservation still publishes.
+///
+/// The kill claims the reservation word first. Releasing the reservation
+/// waits while that claim is held, so the slot cannot be freed, and its
+/// group id reused, between the observation and the signal. A word from a
+/// later reservation does not match the compare-exchange and is not signaled.
 fn kill_published_same_generation(observed: u64) {
     let now = SLOT.load(Ordering::Acquire);
     if generation(now) != generation(observed) {
         return;
     }
-    let pgid = published_pgid(state(now));
-    if pgid > 0 {
-        kill_group(pgid);
+    #[cfg(test)]
+    pause_before_claim();
+    claim_published(now);
+}
+
+/// Tests hold the kill after the word is observed and before it is claimed.
+#[cfg(test)]
+fn pause_before_claim() {
+    if !PAUSE_BEFORE_CLAIM.load(Ordering::Acquire) {
+        return;
+    }
+    CLAIM_REACHED.store(true, Ordering::Release);
+    while PAUSE_BEFORE_CLAIM.load(Ordering::Acquire) {
+        std::hint::spin_loop();
     }
 }
+
+#[cfg(test)]
+static PAUSE_BEFORE_CLAIM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static CLAIM_REACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn kill_group(pgid: i32) {
     if pgid > 0 {
@@ -487,5 +511,114 @@ mod unrecorded_group {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("descendant still alive");
+    }
+}
+
+#[cfg(test)]
+mod lost_reservation {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    struct Reap(Option<std::process::Child>);
+
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let Some(child) = self.0.as_mut() else {
+                return;
+            };
+            let _ = child.kill();
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
+    struct Join(Option<std::thread::JoinHandle<()>>);
+
+    impl Drop for Join {
+        fn drop(&mut self) {
+            super::PAUSE_BEFORE_CLAIM.store(false, Ordering::Release);
+            if let Some(thread) = self.0.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn group_leader() -> std::process::Child {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: runs in the child after fork and before exec. No other
+        // thread is running there. The child is the group leader, so a group
+        // signal names this process.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| super::enter_own_process_group());
+        }
+        command.spawn().expect("sh")
+    }
+
+    #[test]
+    fn a_lost_reservation_word_does_not_signal_either_group() {
+        let _lock = super::super::stop_slot_test_lock();
+        super::PAUSE_BEFORE_CLAIM.store(false, Ordering::Release);
+        super::CLAIM_REACHED.store(false, Ordering::Release);
+        let reservation = super::reserve_stop().expect("reserve");
+        let mut first = Reap(Some(group_leader()));
+        let pgid = i32::try_from(first.0.as_ref().expect("child").id()).expect("pid");
+        super::publish_stop(pgid);
+        let observed = super::armed_word();
+        assert_eq!(
+            super::published_pgid(super::state(observed)),
+            pgid,
+            "the reservation did not publish the group"
+        );
+        super::PAUSE_BEFORE_CLAIM.store(true, Ordering::Release);
+        let join = Join(Some(std::thread::spawn(move || {
+            super::kill_published_same_generation(observed);
+        })));
+        let started = Instant::now();
+        while !super::CLAIM_REACHED.load(Ordering::Acquire) {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the kill did not reach the claim"
+            );
+            std::hint::spin_loop();
+        }
+        drop(reservation);
+        let again = super::reserve_stop().expect("reserve again");
+        let mut second = Reap(Some(group_leader()));
+        let reused = i32::try_from(second.0.as_ref().expect("child").id()).expect("pid");
+        super::publish_stop(reused);
+        drop(join);
+        drop(again);
+        assert!(
+            first
+                .0
+                .as_mut()
+                .expect("child")
+                .try_wait()
+                .expect("wait")
+                .is_none(),
+            "a released group was signaled"
+        );
+        assert!(
+            second
+                .0
+                .as_mut()
+                .expect("child")
+                .try_wait()
+                .expect("wait")
+                .is_none(),
+            "the reservation that replaced it was signaled"
+        );
     }
 }

@@ -281,6 +281,8 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
         crate::containment::kill_unrecorded_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
+        drop(containment);
+        drop(stop);
         return Err(ResolveError::Probe);
     }
     // The child's pre_exec exchange updates the child's copy of the slot,
@@ -295,6 +297,8 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
     if !crate::containment::resume_member_unless_stopped(&mut containment, child.id()) {
         let _ = child.kill();
         let _ = child.wait();
+        drop(containment);
+        drop(stop);
         return Err(ResolveError::Probe);
     }
     let stdout = child.stdout.take();
@@ -304,7 +308,7 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
     let err_buf = Mutex::new(Vec::new());
     let out_done = AtomicBool::new(stdout.is_none());
     let err_done = AtomicBool::new(stderr.is_none());
-    let status = std::thread::scope(|scope| {
+    let status = match std::thread::scope(|scope| {
         if let Some(mut pipe) = stdout {
             let buf = &out_buf;
             let done = &out_done;
@@ -336,7 +340,8 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
                 Ok(Some(status)) => {
                     // The deadline still covers collection. A descendant that
                     // kept a write end open is killed rather than waited on
-                    // past the deadline; the readers then see EOF.
+                    // past the deadline. Text gathered after that kill does
+                    // not authorize a launch.
                     while started.elapsed() < JAVA_PROBE_WAIT
                         && (!out_done.load(Ordering::Acquire) || !err_done.load(Ordering::Acquire))
                     {
@@ -344,6 +349,7 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
                     }
                     if !out_done.load(Ordering::Acquire) || !err_done.load(Ordering::Acquire) {
                         let _ = containment.kill_tree();
+                        return Err(ResolveError::Probe);
                     }
                     return Ok(status);
                 }
@@ -356,16 +362,29 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
                 }
             }
         }
-    })?;
-    // Read the claim before the guard restores the previous disposition.
-    // A descendant that kept a pipe open can still be alive after the
-    // version child has exited. A claimed stop kills that tree and does
-    // not let the captured text start TLC.
-    if stop.finish_wait() {
+    }) {
+        Ok(status) => status,
+        Err(error) => {
+            drop(containment);
+            drop(stop);
+            return Err(error);
+        }
+    };
+    // The claim is read before the guard drops: drop resets the phase.
+    // Containment drops first, so its tree is dead before the guard restores
+    // the previous disposition. A signal after that restore does not leave a
+    // live descendant. On Windows the guard holds a job-handle clone, so the
+    // kernel kill-on-close runs when the guard drops, still before the text
+    // is read.
+    let stopped = stop.finish_wait();
+    if stopped {
         let _ = containment.kill_tree();
+    }
+    drop(containment);
+    drop(stop);
+    if stopped {
         return Err(ResolveError::Probe);
     }
-    drop(stop);
     if !status.success() {
         return Err(ResolveError::Probe);
     }
