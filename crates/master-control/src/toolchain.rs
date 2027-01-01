@@ -278,6 +278,7 @@ fn probe_java(java: &Path, env: &[(OsString, OsString)]) -> Result<String, Resol
     }
     let mut child = command.spawn().map_err(|_| ResolveError::Probe)?;
     if containment.add(child.id()).is_err() {
+        crate::containment::kill_unrecorded_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
         return Err(ResolveError::Probe);
@@ -473,8 +474,25 @@ pub fn cache_jar(
 }
 
 fn publish_current(cache_root: &Path, digest: &str, dest: PathBuf) -> Result<PathBuf, JarPinError> {
-    std::fs::write(cache_root.join(TLC_CURRENT), digest).map_err(|_| JarPinError::Store)?;
+    // A direct write truncates the last good pointer before the replacement
+    // is complete. A reader in that window sees an empty or partial digest.
+    let staging = cache_root.join(current_staging_name());
+    if std::fs::write(&staging, digest).is_err() {
+        let _ = std::fs::remove_file(&staging);
+        return Err(JarPinError::Store);
+    }
+    let pointer = cache_root.join(TLC_CURRENT);
+    if std::fs::rename(&staging, &pointer).is_err() {
+        let _ = std::fs::remove_file(&staging);
+        return Err(JarPinError::Store);
+    }
     Ok(dest)
+}
+
+fn current_staging_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{TLC_CURRENT}.{}.{n}.partial", std::process::id())
 }
 
 fn read_current_digest(cache_root: &Path) -> Result<String, JarPinError> {

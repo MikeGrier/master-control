@@ -212,6 +212,7 @@ fn spawn_in(
     }
     let mut child = command.spawn().map_err(|_| StartError::Spawn)?;
     if let Err(error) = containment.add(child.id()) {
+        crate::containment::kill_unrecorded_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
         return Err(StartError::Containment(error));

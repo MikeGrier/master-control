@@ -393,6 +393,30 @@ fn kill_group(pgid: i32) {
     }
 }
 
+/// Kill and reap a group that was never recorded.
+///
+/// The child's `pre_exec` already made `pid` the group id. Descendants are
+/// in that group. A blocking reap runs only after the group signal succeeds,
+/// so a group this process cannot signal is not waited on.
+pub(super) fn kill_unrecorded_group(pid: u32) {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return;
+    };
+    if pgid <= 0 {
+        return;
+    }
+    let signaled = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    if signaled != 0 {
+        return;
+    }
+    loop {
+        let waited = unsafe { libc::waitpid(-pgid, std::ptr::null_mut(), 0) };
+        if waited <= 0 {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn armed_word() -> u64 {
     SLOT.load(Ordering::Acquire)
@@ -402,4 +426,66 @@ pub(super) fn armed_word() -> u64 {
 #[cfg(test)]
 pub(super) fn apply_observed(word: u64) {
     apply_stop(word);
+}
+
+#[cfg(test)]
+mod unrecorded_group {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_group_kill_reaches_a_descendant_the_child_created() {
+        let marker = std::env::temp_dir().join(format!(
+            "master-control-unrecorded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let script = format!("sleep 30 & echo $! > '{}'; wait", marker.display());
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: runs in the child after fork and before exec. No other
+        // thread is running there. The child is the group leader before it
+        // creates the descendant.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| super::enter_own_process_group());
+        }
+        let mut child = command.spawn().expect("sh");
+        let started = Instant::now();
+        let descendant = loop {
+            if started.elapsed() > Duration::from_secs(5) {
+                super::kill_unrecorded_group(child.id());
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&marker);
+                panic!("descendant did not report");
+            }
+            if let Ok(text) = std::fs::read_to_string(&marker)
+                && let Ok(pid) = text.trim().parse::<i32>()
+                && pid > 0
+            {
+                break pid;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        super::kill_unrecorded_group(child.id());
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&marker);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let alive = unsafe { libc::kill(descendant, 0) == 0 };
+            if !alive {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("descendant still alive");
+    }
 }

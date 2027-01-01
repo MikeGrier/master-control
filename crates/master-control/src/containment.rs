@@ -310,6 +310,21 @@ pub(crate) fn resume_member_unless_stopped(containment: &mut Containment, pid: u
 #[cfg(unix)]
 pub use process_group::enter_own_process_group;
 
+/// Kill a group a child created before any containment recorded it.
+///
+/// Unix spawn puts the child in a group whose id is the child's pid before
+/// exec. An add that fails after that leaves no recorded group for drop to
+/// kill. Killing the child alone leaves descendants in that group. On
+/// Windows the child is created suspended, so there is no group to kill.
+pub(crate) fn kill_unrecorded_group(pid: u32) {
+    #[cfg(unix)]
+    process_group::kill_unrecorded_group(pid);
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
 /// Serializes tests that reserve the process-wide stop slot. Production
 /// starts do not take it. Two tests in one process otherwise install and
 /// restore dispositions at the same time.

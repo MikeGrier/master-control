@@ -429,6 +429,25 @@ fn a_rejected_store_does_not_move_the_current_pointer() {
 }
 
 #[test]
+fn a_second_publish_replaces_the_pointer_and_leaves_no_staging_file() {
+    let root = temp_root();
+    let first = b"first-jar";
+    let second = b"second-jar";
+    cache_jar(&root, &sha256_hex(first), first).expect("first");
+    let next = sha256_hex(second);
+    cache_jar(&root, &next, second).expect("second");
+    assert_eq!(
+        std::fs::read_to_string(root.join("tlc-current")).expect("pointer"),
+        next
+    );
+    let leftover = std::fs::read_dir(&root)
+        .expect("cache")
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().contains("tlc-current."));
+    assert!(!leftover);
+}
+
+#[test]
 fn macos_cache_uses_library_caches() {
     let home = Path::new("/Users/example");
     let dir = toolchain_cache_dir(CacheOs::Macos, None, None, Some(home)).expect("dir");
